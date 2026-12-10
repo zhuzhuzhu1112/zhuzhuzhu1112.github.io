@@ -8,9 +8,9 @@
   <script>
     // 清理旧音乐播放器留下的 Service Worker 和缓存
     if ('serviceWorker' in navigator) {
-      navigator.serviceWorker.getRegistrations().then(rs => rs.forEach(r => r.unregister()));
+      navigator.serviceWorker.getRegistrations().then(rs => rs.forEach(r => { if (!r.scope.includes('/theater/')) r.unregister(); }));
     }
-    if (window.caches) caches.keys().then(ks => ks.forEach(k => caches.delete(k)));
+    if (window.caches) caches.keys().then(ks => ks.forEach(k => { if (!k.startsWith('theater-')) caches.delete(k); }));
     location.replace('./theater/' + location.hash);
   </script>
 </head>

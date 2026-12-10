@@ -2612,13 +2612,25 @@ window.__SCENES__ = [
       let renderStarted = false;
       state.sceneIndex = -1;
 
+      function onProgress(sc, done, total) {
+        if (SCENES[pendingSceneIdx] !== sc) return;
+        const el = document.getElementById('sceneLoading');
+        el.textContent = `「${sc.name}」加载中… ${Math.round(done / total * 100)}%`;
+      }
+      let pendingSceneIdx = -1;
+
       function fetchScene(sc) {
         if (!sceneCache[sc.id]) {
+          let done = 0;
           sceneCache[sc.id] = Promise.all(sc.maps.map(k =>
-            fetch(`${sc.dir}/${k}.txt?v=1`).then(r => {
+            fetch(`${sc.dir}/${k}.txt?v=2`).then(r => {
               if (!r.ok) throw new Error('HTTP ' + r.status);
               return r.text();
-            }).then(txt => [k, txt.trim()])
+            }).then(txt => {
+              done++;
+              if (onProgress) onProgress(sc, done, sc.maps.length);
+              return [k, txt.trim()];
+            })
           )).then(entries => Object.fromEntries(entries))
             .catch(err => { delete sceneCache[sc.id]; throw err; });
         }
@@ -2633,7 +2645,9 @@ window.__SCENES__ = [
         const sc = SCENES[idx];
         if (!sc || idx === state.sceneIndex) return;
         const token = ++sceneLoadToken;
+        pendingSceneIdx = idx;
         const loadingEl = document.getElementById('sceneLoading');
+        loadingEl.textContent = `「${sc.name}」加载中…`;
         const loadTimer = setTimeout(() => loadingEl.classList.add('show'), 150);
         try {
           const mapsObj = await fetchScene(sc);
@@ -2648,7 +2662,12 @@ window.__SCENES__ = [
           updateSceneChips();
           renderPinnedMarkers();
           try { history.replaceState(null, '', '#' + sc.id); } catch (e) {}
-          if (!renderStarted) { renderStarted = true; requestAnimationFrame(render); }
+          if (!renderStarted) {
+            renderStarted = true;
+            requestAnimationFrame(render);
+            // 首个场景就绪后，后台悄悄预载其余场景，切换时秒开
+            setTimeout(() => SCENES.forEach((s, i) => { if (i !== idx) fetchScene(s).catch(() => {}); }), 1500);
+          }
         } catch (err) {
           showToast('场景加载失败，请检查网络后重试');
         } finally {
@@ -2675,6 +2694,11 @@ window.__SCENES__ = [
         const n = parseInt(e.key, 10);
         if (n >= 1 && n <= SCENES.length) switchScene(n - 1);
       });
+
+      // 离线缓存：贴图下载一次后存在手机里，下次打开秒开
+      if ('serviceWorker' in navigator && location.protocol === 'https:') {
+        navigator.serviceWorker.register('./sw.js').catch(() => {});
+      }
 
       window.onload = function () {
         buildDockButtons();
