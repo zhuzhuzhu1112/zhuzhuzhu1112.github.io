@@ -1,0 +1,2690 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <title>光影剧场 · 2.5D 双场景</title>
+  <!-- 独立导出数据注入槽：导出时会自动将所有贴图硬编码为 Base64 写入此处 -->
+  <script id="embedded-maps-data">window.__IS_EXPORTED__ = true;
+window.__EMBEDDED_MAPS__ = null;
+// 多场景配置：贴图数据按需加载，切换场景时才下载
+window.__SCENES__ = [
+  { id: 'staircase', name: '旋转楼梯', icon: '🌀', dir: 'scenes/staircase', maps: ['albedo','depth','normal','edge','seg','roughness','metallic','ao'] },
+  { id: 'saloon',    name: '西部酒馆', icon: '🤠', dir: 'scenes/saloon',    maps: ['albedo','depth','normal','edge','seg'] }
+];</script>
+  <style>
+    :root {
+      --bg: #07080c;
+      --glass: rgba(15, 18, 26, 0.72);
+      --glass-strong: rgba(18, 22, 32, 0.90);
+      --glass-hover: rgba(28, 34, 48, 0.88);
+      --border: rgba(255, 255, 255, 0.13);
+      --border-bright: rgba(255, 255, 255, 0.28);
+      --text: #f3f6fb;
+      --text-muted: rgba(226, 232, 240, 0.68);
+      --accent: #f59e0b;
+      --accent-soft: rgba(245, 158, 11, 0.20);
+      --gold-grad: linear-gradient(135deg, #f59e0b 0%, #fbbf24 55%, #ea580c 100%);
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+      -webkit-tap-highlight-color: transparent;
+      user-select: none;
+    }
+
+    html, body {
+      width: 100vw;
+      height: 100vh;
+      overflow: hidden;
+      background: radial-gradient(circle at 50% 45%, #141824 0%, #050609 100%);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    }
+
+    /* 主影院舞台 */
+    .stage-container {
+      position: fixed;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      overflow: hidden;
+      padding: 0;
+      background: #06070c;
+    }
+
+    .canvas-stage {
+      position: relative;
+      flex-shrink: 0;
+      border-radius: 12px;
+      overflow: hidden;
+      box-shadow: 0 28px 80px rgba(0, 0, 0, 0.85), 0 0 0 1px rgba(255, 255, 255, 0.08);
+      background: #000;
+      cursor: none;
+      touch-action: none;
+      transition: border-radius 0.35s ease, transform 0.32s cubic-bezier(0.22, 1, 0.36, 1);
+      transform-origin: center center;
+    }
+
+    body.immersive .canvas-stage {
+      border-radius: 0;
+    }
+
+    /* 手机竖屏下点击横屏按钮后的真全屏 90° 旋转 */
+    body.force-landscape-rotated .canvas-stage {
+      transform: rotate(90deg);
+      border-radius: 0;
+      box-shadow: none;
+    }
+
+    canvas#glCanvas,
+    canvas#fxCanvas {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      display: block;
+    }
+
+    canvas#fxCanvas {
+      pointer-events: none;
+      z-index: 2;
+    }
+
+    /* 交互光球光标 */
+    .light-cursor {
+      position: absolute;
+      width: 34px;
+      height: 34px;
+      transform: translate(-50%, -50%);
+      pointer-events: none;
+      z-index: 5;
+      transition: opacity 0.35s ease;
+    }
+
+    .light-cursor.idle {
+      opacity: 0.16;
+    }
+
+    .light-cursor-core {
+      position: absolute;
+      inset: 11px;
+      border-radius: 50%;
+      background: #fff;
+      box-shadow: 0 0 12px 4px var(--accent), 0 0 26px 8px rgba(245, 158, 11, 0.4);
+    }
+
+    .light-cursor-ring {
+      position: absolute;
+      inset: 0;
+      border-radius: 50%;
+      border: 1.5px solid rgba(255, 255, 255, 0.65);
+      box-shadow: 0 0 8px rgba(0, 0, 0, 0.5);
+    }
+
+    /* 固定灯光标记（自由布光） */
+    #pinnedLayer {
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+      z-index: 4;
+    }
+
+    .pinned-marker {
+      position: absolute;
+      width: 22px;
+      height: 22px;
+      transform: translate(-50%, -50%);
+      border-radius: 50%;
+      border: 1.5px solid rgba(255, 255, 255, 0.88);
+      box-shadow: 0 0 14px 4px currentColor;
+      animation: pinPulse 2.2s ease-in-out infinite;
+    }
+
+    @keyframes pinPulse {
+      0%, 100% { transform: translate(-50%, -50%) scale(1); opacity: 0.92; }
+      50% { transform: translate(-50%, -50%) scale(1.18); opacity: 0.65; }
+    }
+
+    /* 悬浮 UI 层 */
+    .ui-layer {
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      z-index: 20;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      padding: 16px 20px;
+      transition: opacity 0.35s ease;
+    }
+
+    body.immersive .ui-layer {
+      opacity: 0;
+    }
+
+    body.immersive .ui-layer * {
+      pointer-events: none !important;
+    }
+
+    /* 沉浸模式右上角悬浮操作组（横屏切换 + 退出沉浸） */
+    .immersive-bar {
+      position: fixed;
+      top: 16px;
+      right: 20px;
+      z-index: 35;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      opacity: 0;
+      visibility: hidden;
+      transform: translateY(-8px);
+      transition: all 0.28s ease;
+      pointer-events: none;
+    }
+
+    body.immersive .immersive-bar {
+      opacity: 0.68;
+      visibility: visible;
+      transform: translateY(0);
+      pointer-events: auto;
+    }
+
+    body.immersive .immersive-bar:hover {
+      opacity: 1;
+    }
+
+    /* 当竖屏手机点击横屏旋转后，沉浸控制条顺时针同步贴合横屏右上角 */
+    body.immersive.force-landscape-rotated .immersive-bar {
+      top: auto;
+      bottom: 18px;
+      right: 16px;
+      transform: rotate(90deg);
+      transform-origin: bottom right;
+    }
+
+    .immersive-pill-btn {
+      background: var(--glass);
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
+      border: 1px solid var(--border);
+      color: var(--text);
+      padding: 7px 13px;
+      border-radius: 999px;
+      font-size: 12px;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      transition: all 0.2s ease;
+      white-space: nowrap;
+    }
+
+    .immersive-pill-btn:hover {
+      background: var(--glass-hover);
+      border-color: var(--border-bright);
+    }
+
+    .immersive-pill-btn.active {
+      background: var(--accent-soft);
+      border-color: rgba(245, 158, 11, 0.72);
+      color: #fde68a;
+    }
+
+    /* 顶部栏 */
+    .top-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+
+    .brand-pill {
+      pointer-events: auto;
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      background: var(--glass);
+      backdrop-filter: blur(16px);
+      -webkit-backdrop-filter: blur(16px);
+      border: 1px solid var(--border);
+      padding: 7px 15px;
+      border-radius: 999px;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+    }
+
+    .brand-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--accent);
+      box-shadow: 0 0 10px var(--accent);
+    }
+
+    .brand-title {
+      font-size: 13.5px;
+      font-weight: 600;
+      letter-spacing: 0.4px;
+    }
+
+    .brand-hint {
+      font-size: 11.5px;
+      color: var(--text-muted);
+      padding-left: 10px;
+      border-left: 1px solid rgba(255, 255, 255, 0.14);
+    }
+
+    .top-actions {
+      pointer-events: auto;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .pill-btn {
+      background: var(--glass);
+      backdrop-filter: blur(16px);
+      -webkit-backdrop-filter: blur(16px);
+      border: 1px solid var(--border);
+      color: var(--text);
+      padding: 7px 13px;
+      border-radius: 999px;
+      font-size: 12px;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      transition: all 0.2s ease;
+      box-shadow: 0 6px 18px rgba(0, 0, 0, 0.25);
+    }
+
+    .pill-btn:hover {
+      background: var(--glass-hover);
+      border-color: var(--border-bright);
+      transform: translateY(-1px);
+    }
+
+    .pill-btn.active {
+      background: var(--accent-soft);
+      border-color: rgba(245, 158, 11, 0.65);
+      color: #fde68a;
+    }
+
+    .pill-btn-gold {
+      background: var(--gold-grad);
+      border: 1px solid rgba(255, 230, 150, 0.45);
+      color: #161108;
+      font-weight: 600;
+      box-shadow: 0 6px 20px rgba(245, 158, 11, 0.35);
+    }
+
+    .pill-btn-gold:hover {
+      background: linear-gradient(135deg, #fbbf24 0%, #fcd34d 55%, #f59e0b 100%);
+      border-color: rgba(255, 255, 255, 0.65);
+      color: #111;
+    }
+
+    body.exported-mode .edit-only {
+      display: none !important;
+    }
+
+    /* 底部悬浮毛玻璃控制栏 */
+    .bottom-dock {
+      pointer-events: auto;
+      align-self: center;
+      width: 100%;
+      max-width: 1000px;
+      background: var(--glass);
+      backdrop-filter: blur(20px);
+      -webkit-backdrop-filter: blur(20px);
+      border: 1px solid var(--border);
+      border-radius: 20px;
+      padding: 11px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+      box-shadow: 0 18px 48px rgba(0, 0, 0, 0.55);
+    }
+
+    .dock-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+
+    .dock-label {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--text-muted);
+      white-space: nowrap;
+      width: 52px;
+      flex-shrink: 0;
+      letter-spacing: 0.4px;
+    }
+
+    .dock-scroll {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      overflow-x: auto;
+      scrollbar-width: none;
+      padding-bottom: 2px;
+      flex: 1;
+    }
+
+    .dock-scroll::-webkit-scrollbar {
+      display: none;
+    }
+
+    .style-chip {
+      flex-shrink: 0;
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 6px 12px;
+      border-radius: 11px;
+      background: rgba(255, 255, 255, 0.05);
+      border: 1px solid rgba(255, 255, 255, 0.09);
+      color: rgba(241, 245, 249, 0.88);
+      font-size: 12px;
+      cursor: pointer;
+      transition: all 0.2s ease;
+    }
+
+    .style-chip:hover {
+      background: rgba(255, 255, 255, 0.13);
+      border-color: rgba(255, 255, 255, 0.24);
+      transform: translateY(-1px);
+    }
+
+    .style-chip.active {
+      background: rgba(255, 255, 255, 0.17);
+      border-color: rgba(255, 255, 255, 0.48);
+      color: #fff;
+      font-weight: 600;
+      box-shadow: 0 4px 14px rgba(0, 0, 0, 0.3);
+    }
+
+    .swatch {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      flex-shrink: 0;
+      box-shadow: 0 0 8px currentColor;
+    }
+
+    .light-chip {
+      flex-shrink: 0;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 12px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.04);
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      color: rgba(226, 232, 240, 0.85);
+      font-size: 12px;
+      cursor: pointer;
+      transition: all 0.2s ease;
+    }
+
+    .light-chip:hover {
+      background: rgba(255, 255, 255, 0.12);
+      color: #fff;
+    }
+
+    .light-chip.active {
+      background: var(--accent-soft);
+      border-color: rgba(245, 158, 11, 0.7);
+      color: #fef08a;
+      font-weight: 600;
+    }
+
+    .clear-pins-btn {
+      flex-shrink: 0;
+      display: none;
+      padding: 5px 11px;
+      border-radius: 999px;
+      background: rgba(239, 68, 68, 0.2);
+      border: 1px solid rgba(239, 68, 68, 0.5);
+      color: #fca5a5;
+      font-size: 11.5px;
+      cursor: pointer;
+      transition: all 0.18s;
+    }
+
+    .clear-pins-btn.show {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+    }
+
+    .clear-pins-btn:hover {
+      background: rgba(239, 68, 68, 0.38);
+      color: #fff;
+    }
+
+    /* 中央悬浮导入卡片 */
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 50;
+      background: rgba(5, 7, 12, 0.55);
+      backdrop-filter: blur(8px);
+      -webkit-backdrop-filter: blur(8px);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+    }
+
+    .modal-backdrop.open {
+      display: flex;
+    }
+
+    .glass-card {
+      width: 100%;
+      max-width: 480px;
+      background: var(--glass-strong);
+      border: 1px solid var(--border-bright);
+      border-radius: 22px;
+      padding: 26px 24px 22px;
+      box-shadow: 0 28px 80px rgba(0, 0, 0, 0.72);
+      text-align: center;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    .drop-zone {
+      border: 1.5px dashed rgba(245, 158, 11, 0.55);
+      background: rgba(245, 158, 11, 0.06);
+      border-radius: 16px;
+      padding: 28px 18px;
+      cursor: pointer;
+      transition: all 0.2s ease;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .drop-zone:hover,
+    .drop-zone.dragover {
+      background: rgba(245, 158, 11, 0.14);
+      border-color: #fbbf24;
+      transform: scale(1.01);
+    }
+
+    .drop-icon {
+      width: 48px;
+      height: 48px;
+      border-radius: 14px;
+      background: var(--gold-grad);
+      color: #161108;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 22px;
+      box-shadow: 0 8px 24px rgba(245, 158, 11, 0.35);
+    }
+
+    .drop-title {
+      font-size: 15px;
+      font-weight: 600;
+      color: #fff;
+    }
+
+    .drop-sub {
+      font-size: 12px;
+      color: var(--text-muted);
+      line-height: 1.55;
+    }
+
+    .card-actions {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    /* 通道核对弹窗（5 基础通道 + 3 PBR 材质通道） */
+    .check-card {
+      max-width: 760px;
+      max-height: 88vh;
+      overflow-y: auto;
+      text-align: left;
+    }
+
+    .check-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .check-header h3 {
+      font-size: 15px;
+      font-weight: 600;
+    }
+
+    .check-sub {
+      font-size: 12px;
+      color: var(--text-muted);
+      margin-top: -6px;
+      line-height: 1.5;
+    }
+
+    .check-section-title {
+      font-size: 11.5px;
+      font-weight: 600;
+      color: #fbbf24;
+      letter-spacing: 0.4px;
+      margin-top: 2px;
+    }
+
+    .check-grid {
+      display: grid;
+      grid-template-columns: repeat(5, 1fr);
+      gap: 10px;
+    }
+
+    .check-grid-pbr {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 10px;
+    }
+
+    .check-slot {
+      background: rgba(255, 255, 255, 0.04);
+      border: 1.5px solid var(--border);
+      border-radius: 12px;
+      padding: 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      cursor: pointer;
+      transition: all 0.18s ease;
+      position: relative;
+    }
+
+    .check-slot:hover {
+      background: rgba(255, 255, 255, 0.09);
+      border-color: var(--border-bright);
+    }
+
+    .check-slot.selected {
+      border-color: #fbbf24;
+      background: rgba(245, 158, 11, 0.16);
+      box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.35);
+    }
+
+    .check-thumb {
+      width: 100%;
+      aspect-ratio: var(--thumb-aspect, 16 / 9);
+      max-height: 150px;
+      border-radius: 6px;
+      object-fit: contain;
+      background: #07090f;
+      border: 1px solid rgba(255, 255, 255, 0.1);
+    }
+
+    .check-role {
+      font-size: 12px;
+      font-weight: 600;
+      color: #fff;
+      text-align: center;
+    }
+
+    .check-badge {
+      font-size: 10px;
+      color: #fde68a;
+      text-align: center;
+      opacity: 0.82;
+    }
+
+    .check-replace {
+      font-size: 11px;
+      color: var(--text-muted);
+      background: rgba(255, 255, 255, 0.06);
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      border-radius: 6px;
+      padding: 3px 6px;
+      cursor: pointer;
+      text-align: center;
+      transition: all 0.15s;
+    }
+
+    .check-replace:hover {
+      background: rgba(255, 255, 255, 0.16);
+      color: #fff;
+    }
+
+    /* 全局拖放高亮遮罩 */
+    .global-drop-overlay {
+      position: fixed;
+      inset: 14px;
+      z-index: 80;
+      border-radius: 22px;
+      border: 2.5px dashed #fbbf24;
+      background: rgba(10, 13, 20, 0.82);
+      backdrop-filter: blur(10px);
+      display: none;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      pointer-events: none;
+    }
+
+    .global-drop-overlay.show {
+      display: flex;
+    }
+
+    .global-drop-overlay strong {
+      font-size: 18px;
+      color: #fde68a;
+    }
+
+    .global-drop-overlay span {
+      font-size: 13px;
+      color: var(--text-muted);
+    }
+
+    /* Toast 提示 */
+    .toast {
+      position: fixed;
+      top: 72px;
+      left: 50%;
+      transform: translateX(-50%) translateY(-10px);
+      background: rgba(15, 18, 26, 0.92);
+      backdrop-filter: blur(12px);
+      border: 1px solid rgba(255, 255, 255, 0.18);
+      color: #fff;
+      padding: 8px 18px;
+      border-radius: 999px;
+      font-size: 12.5px;
+      opacity: 0;
+      pointer-events: none;
+      z-index: 90;
+      transition: all 0.25s ease;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
+      white-space: nowrap;
+    }
+
+    .toast.show {
+      opacity: 1;
+      transform: translateX(-50%) translateY(0);
+    }
+
+    @media (max-width: 768px) {
+      .ui-layer { padding: 10px 12px; }
+      .brand-hint { display: none; }
+      .brand-pill { padding: 6px 12px; }
+      .pill-btn { padding: 6px 10px; font-size: 11.5px; }
+      .bottom-dock { padding: 10px; border-radius: 16px; gap: 8px; }
+      .dock-label { width: 44px; font-size: 10.5px; }
+      .style-chip, .light-chip { padding: 5px 10px; font-size: 11.5px; }
+      .canvas-stage { border-radius: 10px; }
+      .check-grid { grid-template-columns: repeat(2, 1fr); }
+      .check-grid-pbr { grid-template-columns: repeat(3, 1fr); }
+    }
+      .scene-loading {
+      position: fixed; inset: 0; z-index: 60; display: flex; align-items: center; justify-content: center;
+      background: rgba(5, 7, 12, 0.55); color: #f5e6c8; font-size: 15px; letter-spacing: 1px;
+      opacity: 0; pointer-events: none; transition: opacity .25s ease;
+    }
+    .scene-loading.show { opacity: 1; pointer-events: auto; }
+    .scene-chip.loading { opacity: .6; }
+  </style>
+</head>
+<body>
+  <div class="scene-loading" id="sceneLoading">场景加载中…</div>
+  <!-- 2.5D 影院主舞台 -->
+  <div class="stage-container">
+    <div class="canvas-stage" id="canvasStage">
+      <canvas id="glCanvas" width="784" height="1404"></canvas>
+      <canvas id="fxCanvas" width="784" height="1404"></canvas>
+      <div id="pinnedLayer"></div>
+      <div class="light-cursor idle" id="lightCursor" style="left: 32.718%; top: 21.769%;">
+        <div class="light-cursor-ring"></div>
+        <div class="light-cursor-core" id="lightCursorCore" style="box-shadow: rgb(173, 224, 255) 0px 0px 12px 4px, rgb(173, 224, 255) 0px 0px 26px 8px;"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 沉浸模式操作条（点击横屏按钮才切换手机真横屏） -->
+  <div class="immersive-bar" id="immersiveBar">
+    <button class="immersive-pill-btn" id="btnLandscape">📱 竖屏旋转</button>
+    <button class="immersive-pill-btn" id="btnExitImmersive">退出沉浸 (H)</button>
+  </div>
+
+  <!-- 极简悬浮 UI 层 -->
+  <div class="ui-layer">
+    <header class="top-bar">
+      <div class="brand-pill">
+        <span class="brand-dot" id="brandDot" style="background: rgb(125, 211, 252); box-shadow: rgb(125, 211, 252) 0px 0px 10px;"></span>
+        <span class="brand-title" id="brandTitle">光影剧场 · 2.5D PBR</span>
+        <span class="brand-hint">移动控制光源 · 滚轮调远近</span>
+      </div>
+
+      <div class="top-actions">
+        <button class="pill-btn active" id="btnParallax">🌀 2.5D 视差</button>
+        <button class="pill-btn" id="btnImmersive">✨ 沉浸模式</button>
+        <button class="pill-btn" id="btnScreenshot">📸 保存截图</button>
+        <button class="pill-btn edit-only" id="btnOpenImport">📂 导入贴图</button>
+        <button class="pill-btn edit-only" id="btnOpenCheck">🧩 通道与材质</button>
+        <button class="pill-btn pill-btn-gold edit-only" id="btnExportHtml">⚡ 导出独立 HTML</button>
+      </div>
+    </header>
+
+    <footer class="bottom-dock">
+      <div class="dock-row">
+        <span class="dock-label">切换场景</span>
+        <div class="dock-scroll" id="sceneRow"></div>
+      </div>
+      <div class="dock-row">
+        <span class="dock-label">画面风格</span>
+        <div class="dock-scroll" id="styleRow"></div>
+      </div>
+      <div class="dock-row">
+        <span class="dock-label">光源玩法</span>
+        <div class="dock-scroll" id="lightRow"></div>
+        <button class="clear-pins-btn" id="btnClearPins">✕ 清空灯光</button>
+      </div>
+    </footer>
+  </div>
+
+  <!-- 批量导入悬浮卡片 -->
+  <div class="modal-backdrop edit-only" id="importModal">
+    <div class="glass-card">
+      <div class="drop-zone" id="importDropZone">
+        <div class="drop-icon">✦</div>
+        <div class="drop-title">一次性全选拖入 5~8 张贴图</div>
+        <div class="drop-sub">基础 5 通道：原图 · 深度图 · 法线图 · 边缘图 · 分割图<br>可选 3 通道：粗糙度 (Roughness) · 金属度 (Metallic) · 环境光遮蔽 (AO)<br>未上传的 PBR 通道将自动物理合成，拖入后可自动识别全部 8 个通道</div>
+        <input type="file" id="batchFileInput" accept="image/*" multiple="" hidden="">
+      </div>
+      <div class="card-actions">
+        <button class="pill-btn pill-btn-gold" id="btnPickFiles">选择 5~8 张图片</button>
+        <button class="pill-btn" id="btnCloseImport">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 通道核对与 PBR 三图（粗糙度 / 金属度 / AO）弹窗 -->
+  <div class="modal-backdrop edit-only" id="checkModal">
+    <div class="glass-card check-card">
+      <div class="check-header">
+        <h3>🧩 通道核对与 PBR 物理材质贴图</h3>
+        <button class="pill-btn" id="btnCloseCheck">完成</button>
+      </div>
+      <div class="check-sub">全部 8 个通道（基础 5 图 + PBR 3 图）均支持依次点击任意两张缩略图快速互换，也可单独上传替换或一键恢复自动物理合成。</div>
+      <div class="check-section-title">基础 5 通道（点击任意两张可跨区互换）</div>
+      <div class="check-grid" id="checkGrid"></div>
+      <div class="check-section-title">PBR 物理材质 3 通道（粗糙度 · 金属度 · 环境光遮蔽 AO）</div>
+      <div class="check-grid-pbr" id="pbrGrid"></div>
+      <input type="file" id="singleFileInput" accept="image/*" hidden="">
+    </div>
+  </div>
+
+  <!-- 导出前温馨提示弹窗 -->
+  <div class="modal-backdrop edit-only" id="exportConfirmModal">
+    <div class="glass-card" style="max-width:420px;">
+      <div style="font-size:15px;font-weight:600;">确认导出独立离线版 HTML？</div>
+      <div style="font-size:12.5px;color:var(--text-muted);line-height:1.6;">
+        将把当前已加载的所有贴图与 PBR 材质通道压缩打包为单个离线 HTML 文件，双击即可在任意设备直接打开运行。
+      </div>
+      <div class="card-actions">
+        <button class="pill-btn pill-btn-gold" id="btnConfirmExportDemo">立即导出</button>
+        <button class="pill-btn" id="btnCancelExport">取消</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 全局拖放遮罩 -->
+  <div class="global-drop-overlay edit-only" id="globalDropOverlay">
+    <strong>松开鼠标，自动识别最多 8 个光影与 PBR 通道</strong>
+    <span>原图 · 深度 · 法线 · 边缘 · 分割 · 粗糙度 · 金属度 · AO</span>
+  </div>
+
+  <!-- 轻量 Toast 提示 -->
+  <div class="toast" id="toast"></div>
+
+  <script>
+    (function () {
+      'use strict';
+
+      // =========================================================
+      // 0. 内置默认 5 张高清对齐贴图（内联为 Base64，零跨域）
+      // =========================================================
+      const DEFAULT_EMBEDDED_MAPS = {};
+
+      // =========================================================
+      // 1. 通道定义、10 种画面风格、7 种光源玩法
+      // =========================================================
+      const SLOTS = [
+        { key: 'albedo', label: '原图' },
+        { key: 'depth',  label: '深度图' },
+        { key: 'normal', label: '法线图' },
+        { key: 'edge',   label: '边缘图' },
+        { key: 'seg',    label: '分割图' }
+      ];
+
+      const PBR_SLOTS = [
+        { key: 'roughness', label: '粗糙度图 (Roughness)', hint: '黑光滑 · 白哑光' },
+        { key: 'metallic',  label: '金属度图 (Metallic)',  hint: '白金属 · 黑非金属' },
+        { key: 'ao',        label: '环境光遮蔽 (AO)',       hint: '缝隙立体阴影' }
+      ];
+
+      const STYLES = [
+        {
+          id: 'sunset', name: '西部夕阳', dot: '#ff9d3b',
+          lightColor: [1.0, 0.72, 0.36], ambientColor: [0.36, 0.24, 0.34], bounceColor: [0.55, 0.28, 0.14],
+          ambient: 0.42, intensity: 1.90, shadow: 0.72, spec: 0.85, gloss: 26.0,
+          edgeGlow: 0.28, edgeColor: [1.0, 0.80, 0.45],
+          desat: 0.0, skyTint: [1.05, 0.74, 0.48], skyMix: 0.18,
+          lanternBoost: 1.05, fogAmt: 0.08, fogColor: [0.88, 0.54, 0.32],
+          aurora: 0.0, holo: 0.0, storm: 0.0, noir: 0.0, stars: 0.0, chroma: 0.0,
+          particle: 'dust'
+        },
+        {
+          id: 'campfire', name: '营火夜话', dot: '#ff5e1a',
+          lightColor: [1.0, 0.48, 0.15], ambientColor: [0.10, 0.15, 0.30], bounceColor: [0.48, 0.18, 0.06],
+          ambient: 0.22, intensity: 2.30, shadow: 0.86, spec: 0.92, gloss: 24.0,
+          edgeGlow: 0.42, edgeColor: [1.0, 0.58, 0.20],
+          desat: 0.05, skyTint: [0.06, 0.09, 0.22], skyMix: 0.82,
+          lanternBoost: 1.55, fogAmt: 0.10, fogColor: [0.12, 0.08, 0.16],
+          aurora: 0.0, holo: 0.0, storm: 0.0, noir: 0.0, stars: 0.55, chroma: 0.0,
+          particle: 'embers'
+        },
+        {
+          id: 'cyber', name: '赛博霓虹', dot: '#00f0ff',
+          lightColor: [0.08, 0.94, 1.0], ambientColor: [0.44, 0.08, 0.58], bounceColor: [0.42, 0.06, 0.48],
+          ambient: 0.28, intensity: 2.20, shadow: 0.78, spec: 1.45, gloss: 48.0,
+          edgeGlow: 1.35, edgeColor: [1.0, 0.14, 0.80],
+          desat: 0.12, skyTint: [0.12, 0.04, 0.26], skyMix: 0.84,
+          lanternBoost: 1.15, fogAmt: 0.13, fogColor: [0.22, 0.05, 0.36],
+          aurora: 0.0, holo: 0.0, storm: 0.0, noir: 0.0, stars: 0.25, chroma: 0.85,
+          particle: 'neon'
+        },
+        {
+          id: 'moon', name: '月下幽蓝', dot: '#7dd3fc',
+          lightColor: [0.68, 0.88, 1.0], ambientColor: [0.10, 0.19, 0.36], bounceColor: [0.12, 0.24, 0.46],
+          ambient: 0.25, intensity: 1.95, shadow: 0.86, spec: 1.12, gloss: 36.0,
+          edgeGlow: 0.52, edgeColor: [0.76, 0.94, 1.0],
+          desat: 0.26, skyTint: [0.06, 0.13, 0.28], skyMix: 0.84,
+          lanternBoost: 1.35, fogAmt: 0.20, fogColor: [0.14, 0.24, 0.42],
+          aurora: 0.0, holo: 0.0, storm: 0.0, noir: 0.0, stars: 1.0, chroma: 0.0,
+          particle: 'mist'
+        },
+        {
+          id: 'aurora', name: '极光幻境', dot: '#34d399',
+          lightColor: [0.38, 1.0, 0.78], ambientColor: [0.20, 0.16, 0.44], bounceColor: [0.14, 0.42, 0.36],
+          ambient: 0.30, intensity: 2.00, shadow: 0.72, spec: 1.05, gloss: 32.0,
+          edgeGlow: 0.70, edgeColor: [0.46, 1.0, 0.84],
+          desat: 0.08, skyTint: [0.04, 0.14, 0.24], skyMix: 0.88,
+          lanternBoost: 1.15, fogAmt: 0.14, fogColor: [0.10, 0.28, 0.32],
+          aurora: 1.0, holo: 0.0, storm: 0.0, noir: 0.0, stars: 0.85, chroma: 0.25,
+          particle: 'sparkles'
+        },
+        {
+          id: 'gilded', name: '鎏金绘本', dot: '#fbbf24',
+          lightColor: [1.0, 0.84, 0.42], ambientColor: [0.26, 0.18, 0.13], bounceColor: [0.44, 0.30, 0.14],
+          ambient: 0.36, intensity: 1.90, shadow: 0.68, spec: 1.35, gloss: 42.0,
+          edgeGlow: 1.48, edgeColor: [1.0, 0.84, 0.28],
+          desat: 0.14, skyTint: [0.58, 0.38, 0.22], skyMix: 0.40,
+          lanternBoost: 1.25, fogAmt: 0.06, fogColor: [0.38, 0.26, 0.15],
+          aurora: 0.0, holo: 0.0, storm: 0.0, noir: 0.0, stars: 0.15, chroma: 0.0,
+          particle: 'gold'
+        },
+        {
+          id: 'storm', name: '雷雨之夜', dot: '#60a5fa',
+          lightColor: [0.78, 0.88, 1.0], ambientColor: [0.08, 0.12, 0.22], bounceColor: [0.10, 0.18, 0.34],
+          ambient: 0.19, intensity: 2.05, shadow: 0.88, spec: 1.55, gloss: 58.0,
+          edgeGlow: 0.55, edgeColor: [0.70, 0.88, 1.0],
+          desat: 0.36, skyTint: [0.05, 0.08, 0.16], skyMix: 0.90,
+          lanternBoost: 1.65, fogAmt: 0.18, fogColor: [0.09, 0.13, 0.22],
+          aurora: 0.0, holo: 0.0, storm: 1.0, noir: 0.0, stars: 0.0, chroma: 0.15,
+          particle: 'rain'
+        },
+        {
+          id: 'noir', name: '黑白胶片', dot: '#e2e8f0',
+          lightColor: [1.0, 0.94, 0.84], ambientColor: [0.15, 0.15, 0.17], bounceColor: [0.18, 0.18, 0.20],
+          ambient: 0.22, intensity: 2.25, shadow: 0.90, spec: 1.15, gloss: 34.0,
+          edgeGlow: 0.58, edgeColor: [1.0, 0.96, 0.88],
+          desat: 0.94, skyTint: [0.10, 0.10, 0.12], skyMix: 0.68,
+          lanternBoost: 1.35, fogAmt: 0.08, fogColor: [0.14, 0.14, 0.15],
+          aurora: 0.0, holo: 0.0, storm: 0.0, noir: 1.0, stars: 0.0, chroma: 0.0,
+          particle: 'dust'
+        },
+        {
+          id: 'holo', name: '全息扫描', dot: '#22d3ee',
+          lightColor: [0.42, 0.96, 1.0], ambientColor: [0.04, 0.22, 0.32], bounceColor: [0.04, 0.36, 0.45],
+          ambient: 0.28, intensity: 2.25, shadow: 0.58, spec: 1.25, gloss: 44.0,
+          edgeGlow: 1.50, edgeColor: [0.16, 0.96, 1.0],
+          desat: 0.0, skyTint: [0.02, 0.10, 0.16], skyMix: 0.92,
+          lanternBoost: 0.35, fogAmt: 0.05, fogColor: [0.02, 0.18, 0.26],
+          aurora: 0.0, holo: 1.0, storm: 0.0, noir: 0.0, stars: 0.2, chroma: 0.90,
+          particle: 'neon'
+        },
+        {
+          id: 'sakura', name: '落樱粉暮', dot: '#f472b6',
+          lightColor: [1.0, 0.74, 0.85], ambientColor: [0.36, 0.22, 0.44], bounceColor: [0.56, 0.30, 0.46],
+          ambient: 0.40, intensity: 1.90, shadow: 0.66, spec: 0.88, gloss: 28.0,
+          edgeGlow: 0.56, edgeColor: [1.0, 0.80, 0.92],
+          desat: 0.04, skyTint: [0.86, 0.50, 0.74], skyMix: 0.58,
+          lanternBoost: 1.10, fogAmt: 0.11, fogColor: [0.76, 0.50, 0.68],
+          aurora: 0.0, holo: 0.0, storm: 0.0, noir: 0.0, stars: 0.25, chroma: 0.0,
+          particle: 'petals'
+        }
+      ];
+
+      const LIGHT_MODES = [
+        { id: 'lantern',   name: '暖光提灯', icon: '🏮' },
+        { id: 'dual',      name: '冷暖双灯', icon: '🌗' },
+        { id: 'spotlight', name: '探索手电', icon: '🔦' },
+        { id: 'fireflies', name: '萤火漫舞', icon: '✨' },
+        { id: 'neonshift', name: '霓虹流光', icon: '🌈' },
+        { id: 'orbit',     name: '光影巡游', icon: '🪐' },
+        { id: 'pin',       name: '自由布光', icon: '📌' }
+      ];
+
+      const PIN_PALETTE = [
+        [1.0, 0.68, 0.28],
+        [0.25, 0.88, 1.0],
+        [1.0, 0.32, 0.72]
+      ];
+
+      // =========================================================
+      // 2. 应用状态与贴图源缓存（含 3 张 PBR 贴图通道）
+      // =========================================================
+      const state = {
+        styleIndex: 0,
+        lightMode: 'lantern',
+        parallaxOn: true,
+        immersive: false,
+        forceLandscape: false,
+        isRotated90: false,
+        hasUserMaps: true,
+        aspect: 16 / 9,
+
+        pointer: { x: 0.52, y: 0.42 },
+        smoothPtr: { x: 0.52, y: 0.42 },
+        ptrSpeed: 0.0,
+        lightZ: 0.30,
+        lastMoveTime: performance.now(),
+        pinnedLights: [],
+        swapSelectedSlot: null,
+        replacingSlot: null,
+
+        sources: {
+          albedo: null, depth: null, normal: null, edge: null, seg: null,
+          roughness: null, metallic: null, ao: null
+        },
+        customPbr: { roughness: false, metallic: false, ao: false },
+        cur: cloneStyle(STYLES[0])
+      };
+
+      function cloneStyle(s) {
+        return {
+          lightColor: [...s.lightColor], ambientColor: [...s.ambientColor], bounceColor: [...s.bounceColor],
+          ambient: s.ambient, intensity: s.intensity, shadow: s.shadow, spec: s.spec, gloss: s.gloss,
+          edgeGlow: s.edgeGlow, edgeColor: [...s.edgeColor],
+          desat: s.desat, skyTint: [...s.skyTint], skyMix: s.skyMix,
+          lanternBoost: s.lanternBoost, fogAmt: s.fogAmt, fogColor: [...s.fogColor],
+          aurora: s.aurora, holo: s.holo, storm: s.storm, noir: s.noir, stars: s.stars, chroma: s.chroma
+        };
+      }
+
+      function lerp(a, b, t) { return a + (b - a) * t; }
+      function lerp3(a, b, t) {
+        a[0] = lerp(a[0], b[0], t);
+        a[1] = lerp(a[1], b[1], t);
+        a[2] = lerp(a[2], b[2], t);
+      }
+
+      // =========================================================
+      // 3. WebGL 1.0 初始化与 PBR Cook-Torrance GGX 片元着色器
+      // =========================================================
+      const stage = document.getElementById('canvasStage');
+      const glCanvas = document.getElementById('glCanvas');
+      const fxCanvas = document.getElementById('fxCanvas');
+      const fxCtx = fxCanvas.getContext('2d');
+      const gl = glCanvas.getContext('webgl', { preserveDrawingBuffer: true, antialias: true });
+
+      if (!gl) {
+        showToast('当前浏览器不支持 WebGL，无法启动 2.5D 光影剧场');
+        return;
+      }
+
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+
+      const VS_SRC = `
+        attribute vec2 aPos;
+        varying vec2 vUv;
+        void main() {
+          vUv = aPos * 0.5 + 0.5;
+          gl_Position = vec4(aPos, 0.0, 1.0);
+        }
+      `;
+
+      const FS_SRC = `
+        precision highp float;
+        varying vec2 vUv;
+
+        uniform sampler2D uAlbedo;
+        uniform sampler2D uDepth;
+        uniform sampler2D uNormal;
+        uniform sampler2D uEdge;
+        uniform sampler2D uSeg;
+        // 3 张 PBR 物理材质贴图通道 (支持自定义上传，也支持自动语义物理合成)
+        uniform sampler2D uRoughMap;
+        uniform sampler2D uMetalMap;
+        uniform sampler2D uAoMap;
+        uniform float uHasRoughMap;
+        uniform float uHasMetalMap;
+        uniform float uHasAoMap;
+
+        uniform float uTime;
+        uniform float uAspect;
+        uniform vec2 uParallax;
+        uniform vec2 uTexel;
+
+        uniform int uLightCount;
+        uniform vec3 uLightPos[4];
+        uniform vec3 uLightCol[4];
+        uniform float uLightInt[4];
+        uniform float uSpotTightness;
+
+        uniform vec3 uAmbientCol;
+        uniform vec3 uBounceCol;
+        uniform float uAmbient;
+        uniform float uShadowStr;
+        uniform float uSpecStr;
+        uniform float uGloss;
+        uniform float uEdgeGlow;
+        uniform vec3 uEdgeCol;
+        uniform float uDesat;
+        uniform vec3 uSkyTint;
+        uniform float uSkyMix;
+        uniform float uLanternBoost;
+        uniform float uFogAmt;
+        uniform vec3 uFogCol;
+        uniform float uAurora;
+        uniform float uHolo;
+        uniform float uStorm;
+        uniform float uNoir;
+        uniform float uStars;
+        uniform float uChroma;
+        uniform float uLightning;
+
+        const float PI = 3.14159265;
+
+        float ign(vec2 p) {
+          return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+        }
+
+        float hash21(vec2 p) {
+          p = fract(p * vec2(123.34, 456.21));
+          p += dot(p, p + 45.32);
+          return fract(p.x * p.y);
+        }
+
+        float noise2D(vec2 p) {
+          vec2 i = floor(p);
+          vec2 f = fract(p);
+          f = f * f * (3.0 - 2.0 * f);
+          float a = hash21(i);
+          float b = hash21(i + vec2(1.0, 0.0));
+          float c = hash21(i + vec2(0.0, 1.0));
+          float d = hash21(i + vec2(1.0, 1.0));
+          return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+        }
+
+        // 修复版油灯精准遮罩：
+        // 油灯实测 RGB≈(0.99, 0.65, 0.02)，吉他实测 RGB≈(1.00, 0.79, 0.01)
+        // 用欧氏色距 + 严格 G 通道上限 (0.70~0.735) 彻底排除吉他误判！
+        float getLanternMask(vec3 seg) {
+          float d = distance(seg, vec3(0.99, 0.65, 0.02));
+          float byDist = smoothstep(0.115, 0.045, d);
+          float gCap = 1.0 - smoothstep(0.705, 0.740, seg.g);
+          return byDist * gCap;
+        }
+
+        // 8 步迭代深度视差遮挡
+        vec2 reliefParallax(vec2 baseUv, vec2 parOffset) {
+          if (length(parOffset) < 0.0001) return baseUv;
+          const int P_STEPS = 8;
+          vec2 stepUv = parOffset / float(P_STEPS);
+          vec2 curUv = baseUv;
+          float curLayer = 1.0;
+          float d = texture2D(uDepth, curUv).r;
+          for (int i = 0; i < P_STEPS; i++) {
+            if (curLayer <= d) break;
+            curUv -= stepUv;
+            curLayer -= 1.0 / float(P_STEPS);
+            d = texture2D(uDepth, clamp(curUv, 0.002, 0.998)).r;
+          }
+          vec2 prevUv = curUv + stepUv;
+          float prevD = texture2D(uDepth, clamp(prevUv, 0.002, 0.998)).r;
+          float afterD = d - curLayer;
+          float beforeD = prevD - (curLayer + 1.0 / float(P_STEPS));
+          float w = clamp(afterD / max(0.0001, afterD - beforeD), 0.0, 1.0);
+          return clamp(mix(curUv, prevUv, w), 0.002, 0.998);
+        }
+
+        // 横竖屏统一比例向量：横屏 (uAspect, 1.0)，竖屏 (1.0, 1.0 / uAspect)
+        vec2 getAspectScale() {
+          return uAspect >= 1.0 ? vec2(uAspect, 1.0) : vec2(1.0, 1.0 / max(uAspect, 0.1));
+        }
+
+        // 10 采样黄金角螺旋 SSAO + 缝隙微遮蔽（横竖屏均为正圆采样）
+        float computeSSAO(vec2 uv, float centerD, float edgeVal) {
+          float occ = 0.0;
+          float rot = ign(gl_FragCoord.xy) * 6.28318;
+          const float GA = 2.3999632;
+          vec2 invScale = 1.0 / getAspectScale();
+          for (int i = 1; i <= 10; i++) {
+            float fi = float(i);
+            float r = sqrt(fi / 10.0) * 0.015;
+            float ang = fi * GA + rot;
+            vec2 off = vec2(cos(ang), sin(ang)) * invScale * r;
+            float sd = texture2D(uDepth, clamp(uv + off, 0.002, 0.998)).r;
+            float diff = sd - centerD;
+            if (diff > 0.007 && diff < 0.16) {
+              occ += smoothstep(0.007, 0.045, diff) * (1.0 - smoothstep(0.09, 0.16, diff));
+            }
+          }
+          float depthAo = 1.0 - clamp(occ * 0.105, 0.0, 0.60);
+          float creviceAo = 1.0 - edgeVal * 0.22;
+          return clamp(depthAo * creviceAo, 0.28, 1.0);
+        }
+
+        // 28 步抖动屏幕空间软阴影
+        float computeShadow(vec2 uv, float pixelDepth, vec3 lPos) {
+          if (uShadowStr <= 0.001) return 1.0;
+          vec3 startP = vec3(uv, pixelDepth);
+          float lightH = max(pixelDepth + 0.035, lPos.z * 1.15 + 0.36);
+          vec3 endP = vec3(lPos.xy, lightH);
+          vec3 ray = endP - startP;
+
+          const int STEPS = 28;
+          float jitter = ign(gl_FragCoord.xy);
+          float occ = 0.0;
+
+          for (int i = 1; i <= STEPS; i++) {
+            float t = (float(i) - 0.5 + jitter * 0.72) / float(STEPS);
+            vec3 sp = startP + ray * t;
+            if (sp.x < 0.0 || sp.x > 1.0 || sp.y < 0.0 || sp.y > 1.0) break;
+            float sd = texture2D(uDepth, sp.xy).r;
+            float diff = sd - sp.z;
+            if (diff > 0.012 && diff < 0.42) {
+              float penumbra = mix(0.045, 0.11, t);
+              float s = smoothstep(0.012, penumbra, diff) * (1.0 - smoothstep(0.25, 0.42, diff));
+              occ = max(occ, s * (1.0 - t * 0.32));
+            }
+          }
+          return 1.0 - clamp(occ * uShadowStr, 0.0, 0.92);
+        }
+
+        // PBR Cook-Torrance GGX 物理镜面分布与菲涅尔
+        float distributionGGX(float NdotH, float roughness) {
+          float a = roughness * roughness;
+          float a2 = a * a;
+          float denom = (NdotH * NdotH) * (a2 - 1.0) + 1.0;
+          return a2 / max(PI * denom * denom, 0.0008);
+        }
+
+        float geometrySchlickGGX(float NdotV, float roughness) {
+          float r = roughness + 1.0;
+          float k = (r * r) / 8.0;
+          return NdotV / max(NdotV * (1.0 - k) + k, 0.001);
+        }
+
+        vec3 fresnelSchlick(float cosTheta, vec3 F0) {
+          return F0 + (1.0 - F0) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
+        }
+
+        vec3 acesFilm(vec3 x) {
+          return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
+        }
+
+        void main() {
+          // 1. 8 步深度视差 + 1.035x 安全过扫描
+          vec2 scaledUv = (vUv - 0.5) / 1.035 + 0.5;
+          vec2 uv = reliefParallax(scaledUv, uParallax);
+
+          vec3 albedo;
+          if (uChroma > 0.01) {
+            vec2 dir = (uv - 0.5) * uChroma * 0.0045;
+            albedo.r = texture2D(uAlbedo, clamp(uv + dir, 0.002, 0.998)).r;
+            albedo.g = texture2D(uAlbedo, uv).g;
+            albedo.b = texture2D(uAlbedo, clamp(uv - dir, 0.002, 0.998)).b;
+          } else {
+            albedo = texture2D(uAlbedo, uv).rgb;
+          }
+
+          float depth = texture2D(uDepth, uv).r;
+          vec3 rawN = texture2D(uNormal, uv).rgb;
+          float edge = texture2D(uEdge, uv).r;
+          vec3 seg = texture2D(uSeg, uv).rgb;
+
+          // 2. 精准语义分割遮罩（横竖屏统一正圆泛光）
+          vec2 aScale = getAspectScale();
+          vec2 invA = 1.0 / aScale;
+          float maskLantern = getLanternMask(seg);
+          float b1 = 0.010, b2 = 0.026, b3 = 0.052;
+          float bloomTight = maskLantern;
+          float bloomMid = (
+            getLanternMask(texture2D(uSeg, uv + vec2(b1 * invA.x, 0.0)).rgb) +
+            getLanternMask(texture2D(uSeg, uv - vec2(b1 * invA.x, 0.0)).rgb) +
+            getLanternMask(texture2D(uSeg, uv + vec2(0.0, b1 * invA.y)).rgb) +
+            getLanternMask(texture2D(uSeg, uv - vec2(0.0, b1 * invA.y)).rgb)
+          ) * 0.25;
+          float bloomWide = (
+            getLanternMask(texture2D(uSeg, uv + vec2(b2 * invA.x, b2 * invA.y)).rgb) +
+            getLanternMask(texture2D(uSeg, uv + vec2(-b2 * invA.x, b2 * invA.y)).rgb) +
+            getLanternMask(texture2D(uSeg, uv + vec2(b2 * invA.x, -b2 * invA.y)).rgb) +
+            getLanternMask(texture2D(uSeg, uv + vec2(-b2 * invA.x, -b2 * invA.y)).rgb) +
+            getLanternMask(texture2D(uSeg, uv + vec2(b3 * invA.x, 0.0)).rgb) +
+            getLanternMask(texture2D(uSeg, uv - vec2(b3 * invA.x, 0.0)).rgb)
+          ) / 6.0;
+
+          float maskSky = smoothstep(0.22, 0.08, distance(seg, vec3(0.11, 0.13, 0.49)))
+                        * (1.0 - smoothstep(0.05, 0.16, depth));
+
+          float maskGirl   = smoothstep(0.20, 0.08, distance(seg, vec3(0.88, 0.12, 0.50)));
+          float maskBoy    = smoothstep(0.20, 0.08, distance(seg, vec3(0.88, 0.30, 0.13)));
+          float maskGuitar = smoothstep(0.18, 0.07, distance(seg, vec3(1.00, 0.79, 0.01)));
+          float maskBarrel = smoothstep(0.22, 0.09, distance(seg, vec3(0.55, 0.27, 0.07)));
+          float maskHay    = smoothstep(0.22, 0.09, distance(seg, vec3(0.55, 0.54, 0.08)));
+          float maskChar   = clamp(maskGirl + maskBoy + maskGuitar, 0.0, 1.0);
+
+          // 3. PBR 三通道物理材质属性：粗糙度 (Roughness) · 金属度 (Metallic) · 环境光遮蔽 (AO)
+          // 若用户未单独上传，则由语义分割 + 原图色度/亮度自动合成差异化物理材质！
+          float alLuma = dot(albedo, vec3(0.299, 0.587, 0.114));
+          float alMax = max(albedo.r, max(albedo.g, albedo.b));
+          float alMin = min(albedo.r, min(albedo.g, albedo.b));
+          float alSat = (alMax - alMin) / max(alMax, 0.001);
+
+          // 默认木墙/走廊/背景半哑光
+          float autoRough = 0.68;
+          float autoMetal = 0.02;
+
+          // 干草堆：极粗糙哑光
+          autoRough = mix(autoRough, 0.92, maskHay);
+          // 人物皮肤/衣服：柔雾哑光，但皮靴（下方深棕）与高光头发略光滑
+          float bootZone = (maskGirl + maskBoy) * smoothstep(0.32, 0.14, uv.y);
+          autoRough = mix(autoRough, 0.64, clamp(maskGirl + maskBoy, 0.0, 1.0));
+          autoRough = mix(autoRough, 0.34, bootZone);
+          // 吉他：亮面烤漆木材（光滑锐利高光，绝不自发光！）
+          autoRough = mix(autoRough, 0.22, maskGuitar);
+          // 木桶：旧木偏哑光，但金属铁箍（低饱和偏灰暗条带）呈现金属光泽
+          float barrelHoop = maskBarrel * smoothstep(0.28, 0.12, alSat) * smoothstep(0.55, 0.22, alLuma);
+          autoRough = mix(autoRough, 0.66, maskBarrel);
+          autoRough = mix(autoRough, 0.28, barrelHoop);
+          autoMetal = mix(autoMetal, 0.82, barrelHoop);
+          // 牛仔银质皮带扣（男孩腰部低饱和亮斑）
+          float buckleZone = maskBoy * smoothstep(0.26, 0.10, alSat) * smoothstep(0.45, 0.72, alLuma)
+                           * smoothstep(0.42, 0.36, uv.y) * smoothstep(0.28, 0.33, uv.y);
+          autoMetal = mix(autoMetal, 0.90, buckleZone);
+          autoRough = mix(autoRough, 0.20, buckleZone);
+          // 油灯：玻璃罩极光滑 + 金属框架高金属度
+          float lanternMetal = maskLantern * smoothstep(0.68, 0.38, alLuma);
+          autoRough = mix(autoRough, 0.15, maskLantern);
+          autoMetal = mix(autoMetal, 0.78, lanternMetal);
+          // 雷雨之夜地面与木质表面带潮湿反光
+          autoRough = mix(autoRough, autoRough * 0.62, uStorm * (1.0 - maskSky));
+
+          // 叠加自定义上传的 Roughness / Metallic / AO 贴图（若有）
+          float roughness = mix(autoRough, texture2D(uRoughMap, uv).r, uHasRoughMap);
+          float metallic  = mix(autoMetal, texture2D(uMetalMap, uv).r, uHasMetalMap);
+          roughness = clamp(roughness, 0.08, 0.96);
+          metallic  = clamp(metallic,  0.0,  0.96);
+
+          // 4. 微表面法线增强
+          vec3 N = normalize(vec3(rawN.r * 2.0 - 1.0, rawN.g * 2.0 - 1.0, max(rawN.b * 2.0 - 1.0, 0.20)));
+          float hC = alLuma + edge * 0.35;
+          float hR = dot(texture2D(uAlbedo, uv + vec2(uTexel.x * 1.4, 0.0)).rgb, vec3(0.299, 0.587, 0.114))
+                   + texture2D(uEdge, uv + vec2(uTexel.x * 1.4, 0.0)).r * 0.35;
+          float hU = dot(texture2D(uAlbedo, uv + vec2(0.0, uTexel.y * 1.4)).rgb, vec3(0.299, 0.587, 0.114))
+                   + texture2D(uEdge, uv + vec2(0.0, uTexel.y * 1.4)).r * 0.35;
+          vec3 microN = vec3((hC - hR) * 1.25, (hC - hU) * 1.25, 0.0);
+          N = normalize(N + microN * (1.0 - maskSky) * (0.4 + 0.6 * roughness));
+
+          // 5. 3D 坐标与视线（横竖屏等比空间坐标）
+          vec3 fragPos = vec3(uv * aScale, depth * 0.44);
+          vec3 V = normalize(vec3(0.5 * aScale, 1.65) - fragPos);
+          float NdotV = max(dot(N, V), 0.001);
+
+          // 6. 程序化动态天空
+          vec3 baseAlbedo = albedo;
+          if (maskSky > 0.01) {
+            vec3 skyCol = mix(baseAlbedo, baseAlbedo * 0.30 + uSkyTint * 0.88, uSkyMix);
+            if (uStars > 0.01) {
+              vec2 starGrid = floor(uv * aScale * 96.0);
+              float rnd = hash21(starGrid);
+              if (rnd > 0.986) {
+                float tw = 0.5 + 0.5 * sin(uTime * (2.5 + rnd * 6.0) + rnd * 40.0);
+                skyCol += vec3(0.85, 0.94, 1.0) * tw * uStars * smoothstep(0.35, 0.85, uv.y) * 1.1;
+              }
+            }
+            if (uAurora > 0.01) {
+              float n1 = noise2D(vec2(uv.x * 5.0 + uTime * 0.18, uv.y * 2.5 - uTime * 0.08));
+              float n2 = noise2D(vec2(uv.x * 11.0 - uTime * 0.25, uv.y * 4.0 + n1 * 1.4));
+              float curtain = smoothstep(0.28, 0.82, n1 * 0.6 + n2 * 0.55) * smoothstep(0.32, 0.92, uv.y);
+              vec3 aurCol = mix(vec3(0.08, 0.98, 0.65), vec3(0.56, 0.20, 1.0), smoothstep(0.35, 0.85, n2));
+              skyCol += aurCol * curtain * 0.92 * uAurora;
+            }
+            if (uLightning > 0.01) {
+              skyCol += vec3(0.80, 0.90, 1.0) * uLightning * 1.35;
+            }
+            baseAlbedo = mix(baseAlbedo, skyCol, maskSky);
+          }
+
+          float luma = dot(baseAlbedo, vec3(0.299, 0.587, 0.114));
+          vec3 styledAlbedo = mix(baseAlbedo, vec3(luma), uDesat);
+
+          // 7. AO 环境光遮蔽（SSAO + 缝隙 AO + 可选外部 AO 贴图）+ 28 步软阴影
+          float autoAo = mix(computeSSAO(uv, depth, edge), 1.0, maskSky);
+          float ao = mix(autoAo, autoAo * texture2D(uAoMap, uv).r, uHasAoMap);
+          float shadow0 = computeShadow(uv, depth, uLightPos[0]);
+
+          // 8. 物理基础渲染 (PBR Cook-Torrance GGX) 多光源重光照
+          // 非金属 F0 = 0.04，金属 F0 = 自身基础色
+          vec3 F0 = mix(vec3(0.04), styledAlbedo, metallic);
+          vec3 directTotal = vec3(0.0);
+          float primaryProx = 0.0;
+          float airGlow = 0.0;
+
+          for (int i = 0; i < 4; i++) {
+            if (i >= uLightCount) break;
+            vec3 lp = uLightPos[i];
+            vec3 l3d = vec3(lp.xy * aScale, lp.z + 0.32);
+            vec3 Lvec = l3d - fragPos;
+            float dist = length(Lvec);
+            vec3 L = normalize(Lvec);
+
+            float atten = 1.0 / (1.0 + dist * dist * 1.28);
+            if (i == 0 && uSpotTightness > 0.01) {
+              float radial = length((uv - lp.xy) * aScale);
+              float coreCone = smoothstep(0.30, 0.04, radial);
+              float outerCone = smoothstep(0.62, 0.16, radial) * 0.42;
+              atten *= (coreCone + outerCone);
+            }
+
+            float rawNdotL = dot(N, L);
+            float NdotL = max(rawNdotL, 0.0);
+            float wrapDiff = clamp((rawNdotL + 0.24) / 1.24, 0.0, 1.0);
+
+            vec3 H = normalize(L + V);
+            float NdotH = max(dot(N, H), 0.0);
+            float HdotV = max(dot(H, V), 0.0);
+
+            // GGX 物理镜面高光（粗糙度控制高光聚散，金属度控制高光染色与能量守恒）
+            float NDF = distributionGGX(NdotH, roughness);
+            float G = geometrySchlickGGX(NdotV, roughness) * geometrySchlickGGX(max(NdotL, 0.001), roughness);
+            vec3 F = fresnelSchlick(HdotV, F0);
+            vec3 specular = (NDF * G * F) / max(4.0 * NdotV * max(NdotL, 0.05), 0.04);
+            specular *= uSpecStr * (0.55 + 0.75 * metallic) * smoothstep(-0.04, 0.20, rawNdotL);
+
+            // 能量守恒：金属几乎没有漫反射，非金属保留温润漫反射
+            vec3 kD = (vec3(1.0) - F) * (1.0 - metallic * 0.85);
+            vec3 diffuse = kD * styledAlbedo * wrapDiff;
+
+            // 人物暖色次表面透光 (SSS) 与菲涅尔边缘轮廓光
+            float sss = pow(clamp(1.0 - abs(rawNdotL), 0.0, 1.0), 2.2) * maskChar * (1.0 - metallic) * 0.24;
+            float rimFresnel = pow(1.0 - NdotV, 2.8) * smoothstep(-0.1, 0.55, rawNdotL) * (1.15 - roughness * 0.5);
+            vec3 rimCol = mix(uLightCol[i], styledAlbedo * uLightCol[i], metallic * 0.6) * rimFresnel * (0.20 + edge * 0.85 + maskChar * 0.26);
+
+            float sh = (i == 0) ? shadow0 : 1.0;
+            vec3 shadowTint = mix(uBounceCol * 0.36, vec3(1.0), sh);
+            vec3 contrib = (diffuse + styledAlbedo * sss + specular) * uLightCol[i] * uLightInt[i] * atten * shadowTint
+                         + rimCol * uLightInt[i] * atten * (0.35 + 0.65 * sh);
+            directTotal += contrib;
+
+            float d2d = length((uv - lp.xy) * aScale);
+            airGlow += exp(-d2d * 3.8) * uLightInt[i] * 0.042;
+
+            if (i == 0) {
+              primaryProx = smoothstep(1.15, 0.05, dist);
+            }
+          }
+
+          if (uLightning > 0.01) {
+            directTotal += (styledAlbedo * 0.65 + vec3(edge * 1.1)) * vec3(0.76, 0.88, 1.0) * uLightning * 0.85;
+          }
+
+          // 9. 半球环境光 + 金属环境反射 + AO 遮蔽
+          vec3 hemi = mix(uAmbientCol * 0.70, uAmbientCol * 1.30, N.y * 0.5 + 0.5);
+          vec3 envSpec = fresnelSchlick(NdotV, F0) * hemi * (1.0 - roughness) * (0.45 + 0.85 * metallic);
+          vec3 ambientLight = (styledAlbedo * (1.0 - metallic * 0.55) * hemi * uAmbient * 1.75 + envSpec * uAmbient * 2.2) * ao;
+          ambientLight += styledAlbedo * maskChar * 0.07 * uAmbient * ao;
+          ambientLight = mix(ambientLight, styledAlbedo * 0.90, maskSky * 0.78);
+
+          // 10. 边缘图动态轮廓光
+          float shimmer = 0.82 + 0.18 * sin(uv.x * 26.0 + uv.y * 18.0 - uTime * 3.2);
+          vec3 edgeLight = uEdgeCol * edge * uEdgeGlow * (0.24 + 0.90 * primaryProx) * shimmer * (0.32 + 0.68 * shadow0);
+
+          // 11. 仅 3 盏油灯双频摇曳自发光 + 多环泛光（吉他绝不误触发）
+          float flicker = 0.88 + 0.08 * sin(uTime * 7.8) + 0.04 * sin(uTime * 19.3 + 1.2);
+          vec3 lanternCore = vec3(1.0, 0.82, 0.42) * bloomTight * 1.35;
+          vec3 lanternHalo = vec3(1.0, 0.58, 0.16) * (bloomMid * 0.75 + bloomWide * 0.48);
+          vec3 lanternBounce = styledAlbedo * vec3(1.0, 0.62, 0.22) * bloomWide * 0.95 * (1.0 - maskLantern);
+          vec3 lanternTotal = (lanternCore + lanternHalo + lanternBounce) * uLanternBoost * flicker;
+
+          // 12. 景深空气雾与体积光晕
+          float fogFactor = (1.0 - depth) * uFogAmt * (1.0 - maskSky * 0.45);
+          vec3 col = ambientLight + directTotal + edgeLight + lanternTotal + uLightCol[0] * airGlow * (1.0 - depth * 0.4);
+          col = mix(col, uFogCol, clamp(fogFactor, 0.0, 0.65));
+
+          // 13. 黑白胶片模式
+          if (uNoir > 0.01) {
+            float g = dot(col, vec3(0.299, 0.587, 0.114));
+            g = smoothstep(0.03, 0.95, g);
+            float grain = (ign(gl_FragCoord.xy + fract(uTime) * 120.0) - 0.5) * 0.065;
+            vec3 mono = vec3(g + grain);
+            col = mix(col, mono + lanternTotal * 0.78, uNoir);
+          }
+
+          // 14. 全息扫描模式
+          if (uHolo > 0.01) {
+            float scanline = 0.86 + 0.14 * sin(uv.y * 280.0 + uTime * 4.5);
+            float waveD = fract(uTime * 0.28);
+            float depthWave = exp(-pow((depth - waveD) * 18.0, 2.0));
+            vec3 blueprint = vec3(0.02, 0.12, 0.20) * (0.35 + 0.65 * depth)
+                           + vec3(0.08, 0.92, 1.0) * (edge * 1.25 + depthWave * 1.35) * scanline;
+            float dL = length((uv - uLightPos[0].xy) * aScale);
+            float reveal = smoothstep(0.42, 0.08, dL);
+            float ring = smoothstep(0.44, 0.41, dL) * smoothstep(0.37, 0.40, dL);
+            vec3 holoCol = mix(blueprint, col * 1.12, reveal) + vec3(0.32, 0.98, 1.0) * (ring * 0.95 + depthWave * 0.35);
+            col = mix(col, holoCol, uHolo);
+          }
+
+          // 15. ACES 色调映射 + 柔和暗角 + 微颗粒
+          col = acesFilm(col * 1.12);
+          float vig = 1.0 - dot((vUv - 0.5) * 1.15, (vUv - 0.5) * 1.15) * 0.28;
+          float fineGrain = (ign(gl_FragCoord.xy + fract(uTime * 0.5) * 60.0) - 0.5) * 0.016;
+          col = clamp(col * vig + fineGrain, 0.0, 1.0);
+
+          gl_FragColor = vec4(col, 1.0);
+        }
+      `;
+
+      function compile(type, src) {
+        const s = gl.createShader(type);
+        gl.shaderSource(s, src);
+        gl.compileShader(s);
+        if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+          console.error('Shader error:', gl.getShaderInfoLog(s));
+        }
+        return s;
+      }
+
+      const prog = gl.createProgram();
+      gl.attachShader(prog, compile(gl.VERTEX_SHADER, VS_SRC));
+      gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, FS_SRC));
+      gl.linkProgram(prog);
+      gl.useProgram(prog);
+
+      const quadBuf = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+      const aPos = gl.getAttribLocation(prog, 'aPos');
+      gl.enableVertexAttribArray(aPos);
+      gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
+
+      const U = {};
+      [
+        'uAlbedo', 'uDepth', 'uNormal', 'uEdge', 'uSeg',
+        'uRoughMap', 'uMetalMap', 'uAoMap', 'uHasRoughMap', 'uHasMetalMap', 'uHasAoMap',
+        'uTime', 'uAspect', 'uParallax', 'uTexel',
+        'uLightCount', 'uLightPos', 'uLightCol', 'uLightInt', 'uSpotTightness',
+        'uAmbientCol', 'uBounceCol', 'uAmbient', 'uShadowStr', 'uSpecStr', 'uGloss',
+        'uEdgeGlow', 'uEdgeCol', 'uDesat', 'uSkyTint', 'uSkyMix',
+        'uLanternBoost', 'uFogAmt', 'uFogCol',
+        'uAurora', 'uHolo', 'uStorm', 'uNoir', 'uStars', 'uChroma', 'uLightning'
+      ].forEach(k => { U[k] = gl.getUniformLocation(prog, k); });
+
+      const ALL_TEX_KEYS = ['albedo', 'depth', 'normal', 'edge', 'seg', 'roughness', 'metallic', 'ao'];
+      const textures = {};
+      ALL_TEX_KEYS.forEach((key, idx) => {
+        const tex = gl.createTexture();
+        gl.activeTexture(gl.TEXTURE0 + idx);
+        gl.bindTexture(gl.TEXTURE_2D, tex);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        // 初始化 1x1 中性纹理，防止未绑定警告
+        const defVal = key === 'ao' ? 255 : (key === 'roughness' ? 160 : 0);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([defVal, defVal, defVal, 255]));
+        textures[key] = tex;
+      });
+
+      gl.uniform1i(U.uAlbedo, 0);
+      gl.uniform1i(U.uDepth, 1);
+      gl.uniform1i(U.uNormal, 2);
+      gl.uniform1i(U.uEdge, 3);
+      gl.uniform1i(U.uSeg, 4);
+      gl.uniform1i(U.uRoughMap, 5);
+      gl.uniform1i(U.uMetalMap, 6);
+      gl.uniform1i(U.uAoMap, 7);
+
+      function uploadTexture(slotKey, source) {
+        const idx = ALL_TEX_KEYS.indexOf(slotKey);
+        if (idx < 0) return;
+        state.sources[slotKey] = source;
+        if (slotKey === 'roughness' || slotKey === 'metallic' || slotKey === 'ao') {
+          state.customPbr[slotKey] = true;
+        }
+        gl.activeTexture(gl.TEXTURE0 + idx);
+        gl.bindTexture(gl.TEXTURE_2D, textures[slotKey]);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
+
+        if (slotKey === 'albedo') {
+          const w = source.naturalWidth || source.width;
+          const h = source.naturalHeight || source.height;
+          if (w && h) {
+            state.aspect = w / h;
+            const clampedThumb = Math.max(0.56, Math.min(2.2, state.aspect));
+            document.documentElement.style.setProperty('--thumb-aspect', clampedThumb.toFixed(4));
+            updateLandscapeBtnUI();
+            resizeStage();
+          }
+        }
+      }
+
+      // =========================================================
+      // 4. 像素级智能 8 通道分类算法（基础 5 通道 + PBR 3 通道）
+      // =========================================================
+      function extractFeatures(img, filename) {
+        const iw = img.naturalWidth || img.width || 128;
+        const ih = img.naturalHeight || img.height || 72;
+        const sc = 128 / Math.max(iw, ih);
+        const W = Math.max(16, Math.round(iw * sc));
+        const H = Math.max(16, Math.round(ih * sc));
+        const c = document.createElement('canvas');
+        c.width = W; c.height = H;
+        const ctx = c.getContext('2d', { willReadFrequently: true });
+        ctx.drawImage(img, 0, 0, W, H);
+        const data = ctx.getImageData(0, 0, W, H).data;
+        const total = W * H;
+
+        let sumR = 0, sumG = 0, sumB = 0, sumLum = 0, sumSat = 0;
+        let blackCnt = 0, brightCnt = 0, veryWhiteCnt = 0, flatCnt = 0, normalBlueCnt = 0, warmCnt = 0, edgeJumpCnt = 0;
+
+        for (let y = 0; y < H; y++) {
+          for (let x = 0; x < W; x++) {
+            const i = (y * W + x) * 4;
+            const r = data[i] / 255;
+            const g = data[i + 1] / 255;
+            const b = data[i + 2] / 255;
+            const maxC = Math.max(r, g, b);
+            const minC = Math.min(r, g, b);
+            const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+            const sat = maxC > 0.001 ? (maxC - minC) / maxC : 0;
+
+            sumR += r; sumG += g; sumB += b;
+            sumLum += lum; sumSat += sat;
+
+            if (lum < 0.08) blackCnt++;
+            if (lum > 0.55) brightCnt++;
+            if (lum > 0.80) veryWhiteCnt++;
+            if (b > 0.52 && b >= r * 0.85 && b >= g * 0.85) normalBlueCnt++;
+            if (r > b + 0.08) warmCnt++;
+
+            if (x > 0) {
+              const p = i - 4;
+              const diff = Math.abs(data[i] - data[p]) + Math.abs(data[i + 1] - data[p + 1]) + Math.abs(data[i + 2] - data[p + 2]);
+              if (diff < 14) flatCnt++;
+              if (diff > 90) edgeJumpCnt++;
+            }
+          }
+        }
+
+        return {
+          name: (filename || '').toLowerCase(),
+          avgR: sumR / total, avgG: sumG / total, avgB: sumB / total,
+          avgLum: sumLum / total, avgSat: sumSat / total,
+          blackRatio: blackCnt / total, brightRatio: brightCnt / total,
+          veryWhiteRatio: veryWhiteCnt / total,
+          flatRatio: flatCnt / ((W - 1) * H),
+          edgeJumpRatio: edgeJumpCnt / ((W - 1) * H),
+          normalBlueRatio: normalBlueCnt / total, warmRatio: warmCnt / total
+        };
+      }
+
+      function scoreForSlot(f, slotKey) {
+        let s = 0;
+        const isGray = f.avgSat < 0.09;
+        if (slotKey === 'edge') {
+          if (isGray) s += 32;
+          if (f.blackRatio > 0.65) s += 42;
+          else if (f.blackRatio > 0.45) s += 18;
+          if (f.avgLum < 0.28) s += 24;
+          if (f.edgeJumpRatio > 0.06) s += 22;
+          if (/edge|canny|line|contour|边缘|线稿/.test(f.name)) s += 55;
+        } else if (slotKey === 'depth') {
+          if (isGray) s += 38;
+          if (f.avgLum >= 0.18 && f.avgLum <= 0.72) s += 24;
+          if (f.blackRatio >= 0.05 && f.blackRatio < 0.55) s += 18;
+          if (f.flatRatio > 0.55) s += 16;
+          if (/depth|zdepth|深度/.test(f.name)) s += 55;
+        } else if (slotKey === 'seg') {
+          if (!isGray) s += 20;
+          if (f.flatRatio > 0.72) s += 48;
+          else if (f.flatRatio > 0.60) s += 24;
+          if (f.avgSat > 0.45) s += 28;
+          if (/seg|mask|semantic|分割/.test(f.name)) s += 55;
+        } else if (slotKey === 'normal') {
+          if (!isGray) s += 20;
+          if (f.avgB > 0.52) s += 35;
+          if (f.normalBlueRatio > 0.45) s += 35;
+          if (f.flatRatio < 0.80) s += 12;
+          if (/normal|nrm|法线/.test(f.name)) s += 55;
+        } else if (slotKey === 'albedo') {
+          if (!isGray) s += 22;
+          if (f.flatRatio < 0.72) s += 28;
+          if (f.avgB < 0.56) s += 20;
+          if (f.warmRatio > 0.28) s += 24;
+          if (f.avgSat > 0.15 && f.avgSat < 0.75) s += 14;
+          if (/albedo|orig|base|diffuse|color|原图/.test(f.name)) s += 55;
+        } else if (slotKey === 'roughness') {
+          if (isGray) s += 34;
+          if (f.avgLum >= 0.28 && f.avgLum <= 0.82) s += 22;
+          if (f.blackRatio < 0.30 && f.veryWhiteRatio < 0.65) s += 18;
+          if (f.edgeJumpRatio < 0.08) s += 10;
+          if (/rough|roughness|gloss|粗糙/.test(f.name)) s += 65;
+        } else if (slotKey === 'metallic') {
+          if (isGray) s += 34;
+          if (f.blackRatio > 0.55) s += 34;
+          if (f.avgLum < 0.35 && f.edgeJumpRatio < 0.06) s += 24;
+          if (/metal|metallic|metalness|金属/.test(f.name)) s += 65;
+        } else if (slotKey === 'ao') {
+          if (isGray) s += 34;
+          if (f.avgLum > 0.68) s += 38;
+          if (f.veryWhiteRatio > 0.45) s += 28;
+          if (f.blackRatio < 0.12) s += 16;
+          if (/(^|[^a-z])ao([^a-z]|$)|ambient|occlusion|遮蔽/.test(f.name)) s += 65;
+        }
+        return s;
+      }
+
+      // 最优二分图最大权匹配（支持最多 8 张图精确全局最优分配）
+      function solveOptimalAssignment(matrix, slotIndices) {
+        const n = matrix.length;
+        const m = slotIndices.length;
+        let bestScore = -Infinity;
+        let bestAssign = [];
+        const used = new Array(m).fill(false);
+        const cur = new Array(n).fill(-1);
+
+        // 预计算每行最大可能分，用于剪枝
+        const rowMax = matrix.map(row => Math.max(...slotIndices.map(si => row[si])));
+        const suffixMax = new Array(n + 1).fill(0);
+        for (let i = n - 1; i >= 0; i--) suffixMax[i] = suffixMax[i + 1] + rowMax[i];
+
+        function dfs(row, score) {
+          if (score + suffixMax[row] <= bestScore) return;
+          if (row === n) {
+            bestScore = score;
+            bestAssign = cur.slice();
+            return;
+          }
+          for (let j = 0; j < m; j++) {
+            if (used[j]) continue;
+            used[j] = true;
+            cur[row] = slotIndices[j];
+            dfs(row + 1, score + matrix[row][slotIndices[j]]);
+            used[j] = false;
+          }
+        }
+        dfs(0, 0);
+        return bestAssign;
+      }
+
+      function loadFileToImage(file) {
+        return new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = e => {
+            const img = new Image();
+            img.onload = () => resolve({ img, name: file.name });
+            img.onerror = reject;
+            img.src = e.target.result;
+          };
+          reader.onerror = reject;
+          reader.readAsDataURL(file);
+        });
+      }
+
+      async function handleBatchFiles(fileList) {
+        const files = Array.from(fileList).filter(f => f.type.startsWith('image/'));
+        if (files.length === 0) {
+          showToast('请拖入图片文件');
+          return;
+        }
+        const loaded = await Promise.all(files.slice(0, 8).map(loadFileToImage));
+        const feats = loaded.map(item => extractFeatures(item.img, item.name));
+        const allKeys = ALL_TEX_KEYS; // 8 个通道：5 基础 + 3 PBR
+
+        const matrix = feats.map(f => allKeys.map(k => scoreForSlot(f, k)));
+        // 若正好拖入 5 张，默认先匹配基础 5 通道（除非文件名明确带有 roughness/metallic/ao）
+        const hasExplicitPbrName = feats.some(f => /rough|metal|(^|[^a-z])ao([^a-z]|$)|occlusion|粗糙|金属|遮蔽/.test(f.name));
+        const candidateSlots = (loaded.length === 5 && !hasExplicitPbrName)
+          ? [0, 1, 2, 3, 4]
+          : [0, 1, 2, 3, 4, 5, 6, 7];
+
+        const assignment = solveOptimalAssignment(matrix, candidateSlots);
+        assignment.forEach((slotIdx, fileIdx) => {
+          if (slotIdx >= 0) uploadTexture(allKeys[slotIdx], loaded[fileIdx].img);
+        });
+
+        state.hasUserMaps = true;
+        closeModal('importModal');
+        renderCheckGrid();
+        const extraPbr = assignment.filter(idx => idx >= 5).length;
+        if (loaded.length === 8) {
+          showToast('✨ 已自动识别并加载全部 8 个通道（5 基础 + 3 PBR 材质）');
+        } else if (extraPbr > 0) {
+          showToast(`✨ 已识别 ${loaded.length} 张贴图（含 ${extraPbr} 张 PBR 材质图），可在「通道与材质」微调`);
+        } else {
+          showToast(`✨ 已自动识别并加载 ${loaded.length} 个通道，可在「通道与材质」核对或互换`);
+        }
+      }
+
+      // =========================================================
+      // 5. 一键导出硬编码单文件 HTML（含可选 PBR 三图）
+      // =========================================================
+      function encodeSourceToDataURL(source, maxSide, mime, quality) {
+        const sw = source.naturalWidth || source.width;
+        const sh = source.naturalHeight || source.height;
+        const scale = Math.min(1, maxSide / Math.max(sw, sh));
+        const dw = Math.max(2, Math.round(sw * scale));
+        const dh = Math.max(2, Math.round(sh * scale));
+        const c = document.createElement('canvas');
+        c.width = dw; c.height = dh;
+        const ctx = c.getContext('2d');
+        ctx.drawImage(source, 0, 0, dw, dh);
+        return mime === 'image/png' ? c.toDataURL('image/png') : c.toDataURL('image/jpeg', quality);
+      }
+
+      function executeExportStandaloneHTML() {
+        showToast('正在压缩编码贴图并打包独立 HTML...');
+        setTimeout(() => {
+          try {
+            const embedded = {
+              albedo: encodeSourceToDataURL(state.sources.albedo, 1920, 'image/jpeg', 0.90),
+              depth:  encodeSourceToDataURL(state.sources.depth,  1920, 'image/jpeg', 0.88),
+              normal: encodeSourceToDataURL(state.sources.normal, 1920, 'image/jpeg', 0.90),
+              edge:   encodeSourceToDataURL(state.sources.edge,   1920, 'image/jpeg', 0.88),
+              seg:    encodeSourceToDataURL(state.sources.seg,    1280, 'image/png')
+            };
+            if (state.customPbr.roughness && state.sources.roughness) {
+              embedded.roughness = encodeSourceToDataURL(state.sources.roughness, 1600, 'image/jpeg', 0.88);
+            }
+            if (state.customPbr.metallic && state.sources.metallic) {
+              embedded.metallic = encodeSourceToDataURL(state.sources.metallic, 1600, 'image/jpeg', 0.88);
+            }
+            if (state.customPbr.ao && state.sources.ao) {
+              embedded.ao = encodeSourceToDataURL(state.sources.ao, 1600, 'image/jpeg', 0.88);
+            }
+
+            const clone = document.documentElement.cloneNode(true);
+            ['styleRow', 'lightRow', 'pinnedLayer', 'checkGrid', 'pbrGrid'].forEach(id => {
+              const el = clone.querySelector('#' + id);
+              if (el) el.innerHTML = '';
+            });
+            clone.querySelectorAll('.modal-backdrop').forEach(m => m.classList.remove('open'));
+            const gDrop = clone.querySelector('#globalDropOverlay');
+            if (gDrop) gDrop.classList.remove('show');
+            const toastEl = clone.querySelector('#toast');
+            if (toastEl) { toastEl.classList.remove('show'); toastEl.textContent = ''; }
+            const bodyEl = clone.querySelector('body');
+            if (bodyEl) bodyEl.classList.remove('immersive', 'exported-mode', 'force-landscape-rotated');
+            const stageEl = clone.querySelector('#canvasStage');
+            if (stageEl) stageEl.removeAttribute('style');
+
+            const safeJson = JSON.stringify(embedded).replace(/<\/script/gi, '<\\/script');
+            const dataScript = clone.querySelector('#embedded-maps-data');
+            if (dataScript) {
+              dataScript.textContent =
+                'window.__IS_EXPORTED__ = true;\nwindow.__EMBEDDED_MAPS__ = ' + safeJson + ';';
+            }
+
+            const htmlStr = '<!DOCTYPE html>\n' + clone.outerHTML;
+            const blob = new Blob([htmlStr], { type: 'text/html;charset=utf-8' });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = '西部光影剧场_2.5D_PBR离线版.html';
+            a.click();
+            setTimeout(() => URL.revokeObjectURL(url), 3000);
+            showToast('✅ 已导出高清离线单文件 HTML，双击即可直接欣赏');
+          } catch (err) {
+            console.error(err);
+            showToast('导出失败，请重试');
+          }
+        }, 60);
+      }
+
+      // =========================================================
+      // 6. 氛围粒子叠加层
+      // =========================================================
+      const particles = Array.from({ length: 56 }, () => ({
+        x: Math.random(), y: Math.random(),
+        r: 0.9 + Math.random() * 2.3,
+        vx: (Math.random() - 0.5) * 0.00045,
+        vy: -0.0002 - Math.random() * 0.00055,
+        phase: Math.random() * Math.PI * 2,
+        rot: Math.random() * Math.PI * 2,
+        vrot: (Math.random() - 0.5) * 0.04
+      }));
+
+      function drawParticles(t, style) {
+        const w = fxCanvas.width;
+        const h = fxCanvas.height;
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        fxCtx.clearRect(0, 0, w, h);
+
+        const type = style.particle;
+        fxCtx.save();
+        for (let i = 0; i < particles.length; i++) {
+          const p = particles[i];
+          if (type === 'rain') {
+            const baseUnit = Math.min(w, h);
+            const dxPx = -baseUnit * 0.0042;
+            const dyPx = baseUnit * 0.042;
+            p.x += dxPx / Math.max(1, w);
+            p.y += dyPx / Math.max(1, h);
+            if (p.y > 1.05) { p.y = -0.05; p.x = Math.random() * 1.2; }
+            fxCtx.strokeStyle = 'rgba(185, 220, 255, 0.30)';
+            fxCtx.lineWidth = 1.15 * dpr;
+            fxCtx.beginPath();
+            fxCtx.moveTo(p.x * w, p.y * h);
+            fxCtx.lineTo(p.x * w + dxPx * 1.9, p.y * h + dyPx * 1.9);
+            fxCtx.stroke();
+          } else {
+            p.x += p.vx + Math.sin(t * 0.75 + p.phase) * 0.00028;
+            p.y += (type === 'petals') ? Math.abs(p.vy) * 1.45 : p.vy;
+            p.rot += p.vrot;
+            if (p.y < -0.05) p.y = 1.05;
+            if (p.y > 1.05) p.y = -0.05;
+            if (p.x < -0.05) p.x = 1.05;
+            if (p.x > 1.05) p.x = -0.05;
+
+            const alpha = 0.25 + 0.55 * Math.abs(Math.sin(t * 1.6 + p.phase));
+            if (type === 'petals') {
+              fxCtx.save();
+              fxCtx.translate(p.x * w, p.y * h);
+              fxCtx.rotate(p.rot);
+              fxCtx.fillStyle = `rgba(255, 182, 218, ${alpha * 0.82})`;
+              fxCtx.beginPath();
+              fxCtx.ellipse(0, 0, p.r * 2.1 * dpr, p.r * 1.1 * dpr, 0, 0, Math.PI * 2);
+              fxCtx.fill();
+              fxCtx.restore();
+            } else {
+              let col = `rgba(255, 222, 165, ${alpha * 0.65})`;
+              if (type === 'embers') col = `rgba(255, 125, 42, ${alpha * 0.88})`;
+              else if (type === 'neon') col = i % 2 === 0 ? `rgba(0, 240, 255, ${alpha * 0.78})` : `rgba(255, 65, 205, ${alpha * 0.78})`;
+              else if (type === 'sparkles') col = `rgba(110, 255, 215, ${alpha * 0.85})`;
+              else if (type === 'gold') col = `rgba(255, 215, 85, ${alpha * 0.88})`;
+              else if (type === 'mist') col = `rgba(190, 225, 255, ${alpha * 0.42})`;
+
+              fxCtx.fillStyle = col;
+              fxCtx.beginPath();
+              fxCtx.arc(p.x * w, p.y * h, p.r * dpr, 0, Math.PI * 2);
+              fxCtx.fill();
+            }
+          }
+        }
+        fxCtx.restore();
+      }
+
+      // =========================================================
+      // 7. 渲染主循环与真横屏全屏自适应
+      // =========================================================
+      function resizeStage() {
+        const vw = window.innerWidth;
+        const vh = window.innerHeight;
+        const imgIsPortrait = (state.aspect || 1) < 0.98;
+        const viewIsPortrait = vh > vw;
+        // 仅当画面方向与屏幕方向相反、且用户点击了旋转按钮时，执行真 90° 全屏旋转
+        const shouldRotate = state.immersive && state.forceLandscape && (imgIsPortrait !== viewIsPortrait);
+        state.isRotated90 = shouldRotate;
+        document.body.classList.toggle('force-landscape-rotated', shouldRotate);
+
+        const availW = shouldRotate ? vh : vw;
+        const availH = shouldRotate ? vw : vh;
+        const targetAspect = state.aspect || (16 / 9);
+
+        let w = availW;
+        let h = w / targetAspect;
+        if (h > availH) {
+          h = availH;
+          w = h * targetAspect;
+        }
+
+        const cssW = Math.max(2, Math.floor(w));
+        const cssH = Math.max(2, Math.floor(h));
+        stage.style.width = cssW + 'px';
+        stage.style.height = cssH + 'px';
+
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        const pxW = Math.max(2, Math.round(cssW * dpr));
+        const pxH = Math.max(2, Math.round(cssH * dpr));
+        if (glCanvas.width !== pxW || glCanvas.height !== pxH) {
+          glCanvas.width = pxW;
+          glCanvas.height = pxH;
+          fxCanvas.width = pxW;
+          fxCanvas.height = pxH;
+          gl.viewport(0, 0, pxW, pxH);
+        }
+      }
+
+      window.addEventListener('resize', resizeStage);
+      window.addEventListener('orientationchange', () => setTimeout(resizeStage, 120));
+      if (typeof ResizeObserver !== 'undefined') {
+        new ResizeObserver(resizeStage).observe(document.documentElement);
+      }
+
+      const cursorEl = document.getElementById('lightCursor');
+      const cursorCore = document.getElementById('lightCursorCore');
+      const startTime = performance.now();
+      let lightningVal = 0;
+      let nextLightning = 3.5;
+
+      function rgbToCss(c) {
+        return `rgb(${Math.round(c[0] * 255)}, ${Math.round(c[1] * 255)}, ${Math.round(c[2] * 255)})`;
+      }
+
+      function render(now) {
+        const t = (now - startTime) * 0.001;
+        const target = STYLES[state.styleIndex];
+        const k = 0.09;
+
+        lerp3(state.cur.lightColor, target.lightColor, k);
+        lerp3(state.cur.ambientColor, target.ambientColor, k);
+        lerp3(state.cur.bounceColor, target.bounceColor, k);
+        lerp3(state.cur.edgeColor, target.edgeColor, k);
+        lerp3(state.cur.skyTint, target.skyTint, k);
+        lerp3(state.cur.fogColor, target.fogColor, k);
+        state.cur.ambient = lerp(state.cur.ambient, target.ambient, k);
+        state.cur.intensity = lerp(state.cur.intensity, target.intensity, k);
+        state.cur.shadow = lerp(state.cur.shadow, target.shadow, k);
+        state.cur.spec = lerp(state.cur.spec, target.spec, k);
+        state.cur.gloss = lerp(state.cur.gloss, target.gloss, k);
+        state.cur.edgeGlow = lerp(state.cur.edgeGlow, target.edgeGlow, k);
+        state.cur.desat = lerp(state.cur.desat, target.desat, k);
+        state.cur.skyMix = lerp(state.cur.skyMix, target.skyMix, k);
+        state.cur.lanternBoost = lerp(state.cur.lanternBoost, target.lanternBoost, k);
+        state.cur.fogAmt = lerp(state.cur.fogAmt, target.fogAmt, k);
+        state.cur.aurora = lerp(state.cur.aurora, target.aurora, k);
+        state.cur.holo = lerp(state.cur.holo, target.holo, k);
+        state.cur.storm = lerp(state.cur.storm, target.storm, k);
+        state.cur.noir = lerp(state.cur.noir, target.noir, k);
+        state.cur.stars = lerp(state.cur.stars, target.stars, k);
+        state.cur.chroma = lerp(state.cur.chroma, target.chroma, k);
+
+        const prevX = state.smoothPtr.x, prevY = state.smoothPtr.y;
+        const idleSec = (now - state.lastMoveTime) * 0.001;
+        if (state.lightMode === 'orbit' && idleSec > 1.2) {
+          const ox = 0.5 + Math.sin(t * 0.7) * 0.34;
+          const oy = 0.45 + Math.sin(t * 1.4) * 0.18;
+          state.smoothPtr.x = lerp(state.smoothPtr.x, ox, 0.04);
+          state.smoothPtr.y = lerp(state.smoothPtr.y, oy, 0.04);
+        } else {
+          state.smoothPtr.x = lerp(state.smoothPtr.x, state.pointer.x, 0.15);
+          state.smoothPtr.y = lerp(state.smoothPtr.y, state.pointer.y, 0.15);
+        }
+        state.ptrSpeed = lerp(state.ptrSpeed, Math.hypot(state.smoothPtr.x - prevX, state.smoothPtr.y - prevY) * 60.0, 0.15);
+
+        if (state.cur.storm > 0.4 && t > nextLightning) {
+          lightningVal = 1.0;
+          nextLightning = t + 3.0 + Math.random() * 4.2;
+        }
+        lightningVal *= 0.84;
+
+        const lPos = new Float32Array(12);
+        const lCol = new Float32Array(12);
+        const lInt = new Float32Array(4);
+        let lCount = 1;
+        let spotTight = 0.0;
+
+        const px = state.smoothPtr.x;
+        const pyScreen = state.smoothPtr.y;
+        const py = 1.0 - pyScreen;
+        const pz = state.lightZ;
+        const baseC = state.cur.lightColor;
+        const baseI = state.cur.intensity;
+
+        if (state.lightMode === 'lantern') {
+          const fl = 1.0 + Math.sin(t * 8.5) * 0.07 + Math.sin(t * 19.0) * 0.03;
+          lPos.set([px, py, pz], 0); lCol.set(baseC, 0); lInt[0] = baseI * fl;
+        } else if (state.lightMode === 'dual') {
+          lCount = 2;
+          lPos.set([px, py, pz], 0); lCol.set([1.0, 0.66, 0.28], 0); lInt[0] = baseI * 1.05;
+          lPos.set([1.0 - px, 0.15 + py * 0.6, pz + 0.12], 3); lCol.set([0.20, 0.74, 1.0], 3); lInt[1] = baseI * 0.85;
+        } else if (state.lightMode === 'spotlight') {
+          spotTight = 1.0;
+          lPos.set([px, py, pz * 0.75], 0); lCol.set([1.0, 0.96, 0.88], 0); lInt[0] = baseI * 1.72;
+        } else if (state.lightMode === 'fireflies') {
+          lCount = 4;
+          for (let i = 0; i < 4; i++) {
+            const ang = t * (0.75 + i * 0.30) + i * 1.57;
+            const rad = (i === 0 ? 0.04 : 0.11) + 0.05 * Math.sin(t * 1.3 + i);
+            lPos.set([px + Math.cos(ang) * rad, py + Math.sin(ang * 1.2) * rad * 0.85, 0.18 + 0.12 * Math.sin(t * 1.8 + i)], i * 3);
+            lCol.set(i % 2 === 0 ? [1.0, 0.86, 0.34] : [0.58, 1.0, 0.56], i * 3);
+            lInt[i] = baseI * (0.50 + 0.18 * Math.sin(t * 4.2 + i * 1.6));
+          }
+        } else if (state.lightMode === 'neonshift') {
+          lCount = 2;
+          const phase = t * 1.4 + state.ptrSpeed * 1.6;
+          const r1 = 0.5 + 0.5 * Math.sin(phase);
+          const g1 = 0.5 + 0.5 * Math.sin(phase + 2.1);
+          const b1 = 0.5 + 0.5 * Math.sin(phase + 4.2);
+          lPos.set([px, py, pz], 0); lCol.set([r1, g1, b1], 0); lInt[0] = baseI * (1.10 + Math.min(0.4, state.ptrSpeed * 0.3));
+          lPos.set([1.0 - px, py, pz + 0.1], 3); lCol.set([b1, r1, g1], 3); lInt[1] = baseI * 0.82;
+        } else if (state.lightMode === 'orbit') {
+          lPos.set([px, py, pz + Math.sin(t * 0.9) * 0.08], 0); lCol.set(baseC, 0); lInt[0] = baseI * 1.05;
+        } else if (state.lightMode === 'pin') {
+          lPos.set([px, py, pz], 0); lCol.set(baseC, 0); lInt[0] = baseI * 0.82;
+          state.pinnedLights.forEach((pl, idx) => {
+            if (idx < 3) {
+              lCount++;
+              lPos.set([pl.x, 1.0 - pl.y, pl.z], (idx + 1) * 3);
+              lCol.set(pl.color, (idx + 1) * 3);
+              lInt[idx + 1] = baseI * 0.95;
+            }
+          });
+        }
+
+        cursorEl.style.left = (px * 100) + '%';
+        cursorEl.style.top = (pyScreen * 100) + '%';
+        cursorEl.classList.toggle('idle', idleSec > 2.2);
+        const orbCss = rgbToCss([lCol[0], lCol[1], lCol[2]]);
+        cursorCore.style.boxShadow = `0 0 12px 4px ${orbCss}, 0 0 26px 8px ${orbCss}`;
+
+        const parScaleX = state.aspect >= 1.0 ? 0.024 / state.aspect : 0.024;
+        const parScaleY = state.aspect >= 1.0 ? 0.024 : 0.024 * state.aspect;
+        const parX = state.parallaxOn ? (px - 0.5) * parScaleX * 1.5 : 0.0;
+        const parY = state.parallaxOn ? (py - 0.5) * parScaleY * 1.5 : 0.0;
+
+        gl.uniform1f(U.uTime, t);
+        gl.uniform1f(U.uAspect, state.aspect);
+        gl.uniform2f(U.uParallax, parX, parY);
+        gl.uniform2f(U.uTexel, 1.0 / Math.max(1, glCanvas.width), 1.0 / Math.max(1, glCanvas.height));
+        gl.uniform1f(U.uHasRoughMap, state.customPbr.roughness ? 1.0 : 0.0);
+        gl.uniform1f(U.uHasMetalMap, state.customPbr.metallic ? 1.0 : 0.0);
+        gl.uniform1f(U.uHasAoMap, state.customPbr.ao ? 1.0 : 0.0);
+
+        gl.uniform1i(U.uLightCount, lCount);
+        gl.uniform3fv(U.uLightPos, lPos);
+        gl.uniform3fv(U.uLightCol, lCol);
+        gl.uniform1fv(U.uLightInt, lInt);
+        gl.uniform1f(U.uSpotTightness, spotTight);
+
+        gl.uniform3fv(U.uAmbientCol, state.cur.ambientColor);
+        gl.uniform3fv(U.uBounceCol, state.cur.bounceColor);
+        gl.uniform1f(U.uAmbient, state.cur.ambient * (spotTight > 0.5 ? 0.34 : 1.0));
+        gl.uniform1f(U.uShadowStr, state.cur.shadow);
+        gl.uniform1f(U.uSpecStr, state.cur.spec);
+        gl.uniform1f(U.uGloss, state.cur.gloss);
+        gl.uniform1f(U.uEdgeGlow, state.cur.edgeGlow);
+        gl.uniform3fv(U.uEdgeCol, state.cur.edgeColor);
+        gl.uniform1f(U.uDesat, state.cur.desat);
+        gl.uniform3fv(U.uSkyTint, state.cur.skyTint);
+        gl.uniform1f(U.uSkyMix, state.cur.skyMix);
+        gl.uniform1f(U.uLanternBoost, state.cur.lanternBoost);
+        gl.uniform1f(U.uFogAmt, state.cur.fogAmt);
+        gl.uniform3fv(U.uFogCol, state.cur.fogColor);
+        gl.uniform1f(U.uAurora, state.cur.aurora);
+        gl.uniform1f(U.uHolo, state.cur.holo);
+        gl.uniform1f(U.uStorm, state.cur.storm);
+        gl.uniform1f(U.uNoir, state.cur.noir);
+        gl.uniform1f(U.uStars, state.cur.stars);
+        gl.uniform1f(U.uChroma, state.cur.chroma);
+        gl.uniform1f(U.uLightning, lightningVal);
+
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+        drawParticles(t, target);
+        requestAnimationFrame(render);
+      }
+
+      // =========================================================
+      // 8. UI 交互、真横屏坐标映射与弹窗绑定
+      // =========================================================
+      let toastTimer = null;
+      function showToast(msg) {
+        const el = document.getElementById('toast');
+        el.textContent = msg;
+        el.classList.add('show');
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => el.classList.remove('show'), 2200);
+      }
+
+      function openModal(id) { document.getElementById(id).classList.add('open'); }
+      function closeModal(id) { document.getElementById(id).classList.remove('open'); }
+
+      // 支持正常方向与 CSS 90° 顺时针真横屏旋转后的精确指针/触控坐标映射
+      function clientToStageUv(clientX, clientY) {
+        const rect = stage.getBoundingClientRect();
+        let nx, ny;
+        if (state.isRotated90) {
+          nx = (clientY - rect.top) / Math.max(1, rect.height);
+          ny = 1.0 - (clientX - rect.left) / Math.max(1, rect.width);
+        } else {
+          nx = (clientX - rect.left) / Math.max(1, rect.width);
+          ny = (clientY - rect.top) / Math.max(1, rect.height);
+        }
+        return {
+          x: Math.min(1, Math.max(0, nx)),
+          y: Math.min(1, Math.max(0, ny))
+        };
+      }
+
+      function updatePointer(clientX, clientY) {
+        const uv = clientToStageUv(clientX, clientY);
+        state.pointer.x = uv.x;
+        state.pointer.y = uv.y;
+        state.lastMoveTime = performance.now();
+      }
+
+      stage.addEventListener('mousemove', e => updatePointer(e.clientX, e.clientY));
+      stage.addEventListener('touchstart', e => {
+        if (e.touches[0]) updatePointer(e.touches[0].clientX, e.touches[0].clientY);
+      }, { passive: true });
+      stage.addEventListener('touchmove', e => {
+        if (e.touches[0]) updatePointer(e.touches[0].clientX, e.touches[0].clientY);
+      }, { passive: true });
+
+      stage.addEventListener('wheel', e => {
+        e.preventDefault();
+        state.lightZ = Math.min(0.85, Math.max(0.08, state.lightZ + (e.deltaY > 0 ? 0.035 : -0.035)));
+        const pct = Math.round(((state.lightZ - 0.08) / 0.77) * 100);
+        showToast(`光源高度：${pct}%`);
+      }, { passive: false });
+
+      function renderPinnedMarkers() {
+        const layer = document.getElementById('pinnedLayer');
+        layer.innerHTML = '';
+        if (state.lightMode !== 'pin') return;
+        state.pinnedLights.forEach(pl => {
+          const m = document.createElement('div');
+          m.className = 'pinned-marker';
+          m.style.left = (pl.x * 100) + '%';
+          m.style.top = (pl.y * 100) + '%';
+          m.style.color = rgbToCss(pl.color);
+          layer.appendChild(m);
+        });
+      }
+
+      stage.addEventListener('click', e => {
+        if (state.lightMode !== 'pin') return;
+        const { x, y } = clientToStageUv(e.clientX, e.clientY);
+        const hitIdx = state.pinnedLights.findIndex(p => Math.hypot(p.x - x, p.y - y) < 0.045);
+        if (hitIdx >= 0) {
+          state.pinnedLights.splice(hitIdx, 1);
+          showToast('已移除该盏固定灯光');
+        } else {
+          if (state.pinnedLights.length >= 3) state.pinnedLights.shift();
+          const col = PIN_PALETTE[state.pinnedLights.length % PIN_PALETTE.length];
+          state.pinnedLights.push({ x, y, z: state.lightZ, color: col });
+          showToast(`已钉住第 ${state.pinnedLights.length} 盏固定光源（最多 3 盏）`);
+        }
+        renderPinnedMarkers();
+      });
+
+      stage.addEventListener('contextmenu', e => {
+        if (state.lightMode === 'pin' && state.pinnedLights.length > 0) {
+          e.preventDefault();
+          state.pinnedLights.pop();
+          renderPinnedMarkers();
+          showToast('已移除最近放置的固定光源');
+        }
+      });
+
+      function buildDockButtons() {
+        const styleRow = document.getElementById('styleRow');
+        styleRow.innerHTML = '';
+        STYLES.forEach((s, idx) => {
+          const btn = document.createElement('button');
+          btn.className = 'style-chip' + (idx === state.styleIndex ? ' active' : '');
+          btn.innerHTML = `<span class="swatch" style="background:${s.dot};color:${s.dot}"></span><span>${s.name}</span>`;
+          btn.addEventListener('click', () => {
+            state.styleIndex = idx;
+            styleRow.querySelectorAll('.style-chip').forEach((b, i) => b.classList.toggle('active', i === idx));
+            document.getElementById('brandDot').style.background = s.dot;
+            document.getElementById('brandDot').style.boxShadow = `0 0 10px ${s.dot}`;
+          });
+          styleRow.appendChild(btn);
+        });
+
+        const lightRow = document.getElementById('lightRow');
+        const btnClearPins = document.getElementById('btnClearPins');
+        lightRow.innerHTML = '';
+        LIGHT_MODES.forEach((m, idx) => {
+          const btn = document.createElement('button');
+          btn.className = 'light-chip' + (m.id === state.lightMode ? ' active' : '');
+          btn.innerHTML = `<span>${m.icon}</span><span>${m.name}</span>`;
+          btn.addEventListener('click', () => {
+            state.lightMode = m.id;
+            lightRow.querySelectorAll('.light-chip').forEach((b, i) => b.classList.toggle('active', i === idx));
+            btnClearPins.classList.toggle('show', m.id === 'pin');
+            renderPinnedMarkers();
+            if (m.id === 'pin') showToast('点击画面放置固定灯光，再次点击或右键移除');
+          });
+          lightRow.appendChild(btn);
+        });
+      }
+
+      document.getElementById('btnClearPins').addEventListener('click', () => {
+        state.pinnedLights = [];
+        renderPinnedMarkers();
+        showToast('已清空所有固定灯光');
+      });
+
+      // 通道核对 + 3 张 PBR 材质图网格渲染
+      function renderCheckGrid() {
+        const grid = document.getElementById('checkGrid');
+        grid.innerHTML = '';
+        SLOTS.forEach(s => {
+          const card = document.createElement('div');
+          card.className = 'check-slot' + (state.swapSelectedSlot === s.key ? ' selected' : '');
+          const img = document.createElement('img');
+          img.className = 'check-thumb';
+          const src = state.sources[s.key];
+          if (src) img.src = (src instanceof HTMLCanvasElement) ? src.toDataURL('image/jpeg', 0.7) : src.src;
+          const role = document.createElement('div');
+          role.className = 'check-role';
+          role.textContent = s.label;
+
+          const repBtn = document.createElement('button');
+          repBtn.className = 'check-replace';
+          repBtn.textContent = '单独替换';
+          repBtn.addEventListener('click', e => {
+            e.stopPropagation();
+            state.replacingSlot = s.key;
+            document.getElementById('singleFileInput').click();
+          });
+
+          card.addEventListener('click', () => {
+            if (!state.swapSelectedSlot) {
+              state.swapSelectedSlot = s.key;
+              renderCheckGrid();
+            } else if (state.swapSelectedSlot === s.key) {
+              state.swapSelectedSlot = null;
+              renderCheckGrid();
+            } else {
+              const a = state.swapSelectedSlot;
+              const b = s.key;
+              const srcA = state.sources[a];
+              const srcB = state.sources[b];
+              const isPbrA = (a === 'roughness' || a === 'metallic' || a === 'ao');
+              if (srcB) uploadTexture(a, srcB);
+              else if (isPbrA) { state.sources[a] = null; state.customPbr[a] = false; }
+              if (srcA) uploadTexture(b, srcA);
+              state.swapSelectedSlot = null;
+              renderCheckGrid();
+              const labelA = (SLOTS.concat(PBR_SLOTS).find(x => x.key === a) || {}).label || a;
+              showToast(`已互换「${labelA}」与「${s.label}」`);
+            }
+          });
+
+          card.appendChild(img);
+          card.appendChild(role);
+          card.appendChild(repBtn);
+          grid.appendChild(card);
+        });
+
+        function handleSlotSwapClick(slotKey, label) {
+          if (!state.swapSelectedSlot) {
+            state.swapSelectedSlot = slotKey;
+            renderCheckGrid();
+          } else if (state.swapSelectedSlot === slotKey) {
+            state.swapSelectedSlot = null;
+            renderCheckGrid();
+          } else {
+            const a = state.swapSelectedSlot;
+            const b = slotKey;
+            const srcA = state.sources[a];
+            const srcB = state.sources[b];
+            const isPbrA = (a === 'roughness' || a === 'metallic' || a === 'ao');
+            const isPbrB = (b === 'roughness' || b === 'metallic' || b === 'ao');
+            if (srcB) {
+              uploadTexture(a, srcB);
+            } else if (isPbrA) {
+              state.sources[a] = null;
+              state.customPbr[a] = false;
+            }
+            if (srcA) {
+              uploadTexture(b, srcA);
+            } else if (isPbrB) {
+              state.sources[b] = null;
+              state.customPbr[b] = false;
+            }
+            state.swapSelectedSlot = null;
+            renderCheckGrid();
+            const labelA = (SLOTS.concat(PBR_SLOTS).find(x => x.key === a) || {}).label || a;
+            showToast(`已互换「${labelA}」与「${label}」`);
+          }
+        }
+
+        const pbrGrid = document.getElementById('pbrGrid');
+        pbrGrid.innerHTML = '';
+        PBR_SLOTS.forEach(ps => {
+          const card = document.createElement('div');
+          card.className = 'check-slot' + (state.swapSelectedSlot === ps.key ? ' selected' : '');
+          const src = state.sources[ps.key];
+          if (src && state.customPbr[ps.key]) {
+            const img = document.createElement('img');
+            img.className = 'check-thumb';
+            img.src = (src instanceof HTMLCanvasElement) ? src.toDataURL('image/jpeg', 0.7) : src.src;
+            card.appendChild(img);
+          } else {
+            const ph = document.createElement('div');
+            ph.className = 'check-thumb';
+            ph.style.display = 'flex';
+            ph.style.alignItems = 'center';
+            ph.style.justifyContent = 'center';
+            ph.style.fontSize = '11px';
+            ph.style.color = '#94a3b8';
+            ph.textContent = '已自动物理合成';
+            card.appendChild(ph);
+          }
+          const role = document.createElement('div');
+          role.className = 'check-role';
+          role.textContent = ps.label;
+          const badge = document.createElement('div');
+          badge.className = 'check-badge';
+          badge.textContent = state.customPbr[ps.key] ? '已使用自定义贴图' : ps.hint;
+
+          const btnWrap = document.createElement('div');
+          btnWrap.style.display = 'flex';
+          btnWrap.style.gap = '4px';
+
+          const repBtn = document.createElement('button');
+          repBtn.className = 'check-replace';
+          repBtn.style.flex = '1';
+          repBtn.textContent = state.customPbr[ps.key] ? '更换' : '上传自定义图';
+          repBtn.addEventListener('click', e => {
+            e.stopPropagation();
+            state.replacingSlot = ps.key;
+            document.getElementById('singleFileInput').click();
+          });
+          btnWrap.appendChild(repBtn);
+
+          if (state.customPbr[ps.key]) {
+            const rstBtn = document.createElement('button');
+            rstBtn.className = 'check-replace';
+            rstBtn.textContent = '恢复自动';
+            rstBtn.addEventListener('click', e => {
+              e.stopPropagation();
+              state.sources[ps.key] = null;
+              state.customPbr[ps.key] = false;
+              renderCheckGrid();
+              showToast(`「${ps.label}」已恢复自动物理合成`);
+            });
+            btnWrap.appendChild(rstBtn);
+          }
+
+          card.addEventListener('click', () => handleSlotSwapClick(ps.key, ps.label));
+
+          card.appendChild(role);
+          card.appendChild(badge);
+          card.appendChild(btnWrap);
+          pbrGrid.appendChild(card);
+        });
+      }
+
+      document.getElementById('singleFileInput').addEventListener('change', async e => {
+        const file = e.target.files[0];
+        if (file && state.replacingSlot) {
+          const loaded = await loadFileToImage(file);
+          uploadTexture(state.replacingSlot, loaded.img);
+          state.hasUserMaps = true;
+          renderCheckGrid();
+          const found = SLOTS.concat(PBR_SLOTS).find(x => x.key === state.replacingSlot);
+          showToast(`已载入「${found ? found.label : state.replacingSlot}」`);
+        }
+        e.target.value = '';
+      });
+
+      // 顶部功能按钮 & 沉浸模式 + 横屏显示切换
+      const btnParallax = document.getElementById('btnParallax');
+      const btnLandscape = document.getElementById('btnLandscape');
+
+      btnParallax.addEventListener('click', () => {
+        state.parallaxOn = !state.parallaxOn;
+        btnParallax.classList.toggle('active', state.parallaxOn);
+      });
+
+      function updateLandscapeBtnUI() {
+        const imgIsPortrait = (state.aspect || 1) < 0.98;
+        btnLandscape.classList.toggle('active', state.forceLandscape);
+        if (imgIsPortrait) {
+          btnLandscape.textContent = state.forceLandscape ? '📱 恢复方向' : '📱 竖屏旋转';
+        } else {
+          btnLandscape.textContent = state.forceLandscape ? '📱 退出横屏' : '📱 横屏显示';
+        }
+      }
+
+      async function setForceLandscape(enable) {
+        state.forceLandscape = enable;
+        updateLandscapeBtnUI();
+
+        if (enable) {
+          // 优先尝试原生全屏 + 锁定横屏（Android Chrome 支持），不支持时自动走 CSS 90° 真横屏旋转
+          try {
+            if (document.documentElement.requestFullscreen && !document.fullscreenElement) {
+              await document.documentElement.requestFullscreen();
+            }
+            if (screen.orientation && screen.orientation.lock) {
+              await screen.orientation.lock('landscape');
+            }
+          } catch (_) {
+            // iOS Safari 或未允许锁定方向时静默回退到 CSS 90° 真横屏全屏旋转
+          }
+          resizeStage();
+          showToast(state.isRotated90 ? '已切换为全屏横屏显示' : '已开启横屏显示');
+        } else {
+          try {
+            if (screen.orientation && screen.orientation.unlock) {
+              screen.orientation.unlock();
+            }
+            if (document.fullscreenElement && document.exitFullscreen) {
+              await document.exitFullscreen();
+            }
+          } catch (_) {}
+          resizeStage();
+        }
+      }
+
+      btnLandscape.addEventListener('click', () => setForceLandscape(!state.forceLandscape));
+
+      function toggleImmersive() {
+        state.immersive = !state.immersive;
+        document.body.classList.toggle('immersive', state.immersive);
+        if (!state.immersive && state.forceLandscape) {
+          setForceLandscape(false);
+        } else {
+          setTimeout(resizeStage, 60);
+        }
+      }
+      document.getElementById('btnImmersive').addEventListener('click', toggleImmersive);
+      document.getElementById('btnExitImmersive').addEventListener('click', toggleImmersive);
+      window.addEventListener('keydown', e => {
+        if ((e.key === 'h' || e.key === 'H') && !document.querySelector('.modal-backdrop.open')) {
+          toggleImmersive();
+        }
+      });
+
+      document.getElementById('btnScreenshot').addEventListener('click', () => {
+        const out = document.createElement('canvas');
+        out.width = glCanvas.width;
+        out.height = glCanvas.height;
+        const ctx = out.getContext('2d');
+        ctx.drawImage(glCanvas, 0, 0);
+        ctx.drawImage(fxCanvas, 0, 0);
+        const link = document.createElement('a');
+        link.download = `西部光影剧场_${STYLES[state.styleIndex].name}_${Date.now()}.png`;
+        link.href = out.toDataURL('image/png');
+        link.click();
+        showToast('已保存高清合成 PNG 截图（含氛围粒子）');
+      });
+
+      const batchInput = document.getElementById('batchFileInput');
+      const dropZone = document.getElementById('importDropZone');
+      document.getElementById('btnPickFiles').addEventListener('click', () => batchInput.click());
+      dropZone.addEventListener('click', () => batchInput.click());
+      batchInput.addEventListener('change', e => {
+        if (e.target.files.length) handleBatchFiles(e.target.files);
+        e.target.value = '';
+      });
+
+      document.getElementById('btnCloseImport').addEventListener('click', () => closeModal('importModal'));
+      document.getElementById('btnOpenImport').addEventListener('click', () => openModal('importModal'));
+      document.getElementById('btnOpenCheck').addEventListener('click', () => {
+        state.swapSelectedSlot = null;
+        renderCheckGrid();
+        openModal('checkModal');
+      });
+      document.getElementById('btnCloseCheck').addEventListener('click', () => closeModal('checkModal'));
+
+      document.getElementById('btnExportHtml').addEventListener('click', () => openModal('exportConfirmModal'));
+      document.getElementById('btnConfirmExportDemo').addEventListener('click', () => {
+        closeModal('exportConfirmModal');
+        executeExportStandaloneHTML();
+      });
+      document.getElementById('btnCancelExport').addEventListener('click', () => closeModal('exportConfirmModal'));
+
+      let dragDepth = 0;
+      const gOverlay = document.getElementById('globalDropOverlay');
+      window.addEventListener('dragenter', e => {
+        if (window.__IS_EXPORTED__) return;
+        e.preventDefault();
+        dragDepth++;
+        gOverlay.classList.add('show');
+      });
+      window.addEventListener('dragover', e => {
+        if (window.__IS_EXPORTED__) return;
+        e.preventDefault();
+      });
+      window.addEventListener('dragleave', () => {
+        if (window.__IS_EXPORTED__) return;
+        dragDepth = Math.max(0, dragDepth - 1);
+        if (dragDepth === 0) gOverlay.classList.remove('show');
+      });
+      window.addEventListener('drop', e => {
+        if (window.__IS_EXPORTED__) return;
+        e.preventDefault();
+        dragDepth = 0;
+        gOverlay.classList.remove('show');
+        if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+          handleBatchFiles(e.dataTransfer.files);
+        }
+      });
+
+      // =========================================================
+      // 9. 启动入口
+      // =========================================================
+      function loadEmbeddedMaps(mapsObj) {
+        const keys = ALL_TEX_KEYS.filter(k => mapsObj && mapsObj[k]);
+        return Promise.all(keys.map(k => new Promise(resolve => {
+          const img = new Image();
+          img.crossOrigin = 'anonymous';
+          img.onload = () => { uploadTexture(k, img); resolve(); };
+          img.onerror = resolve;
+          img.src = mapsObj[k];
+        })));
+      }
+
+      // ===== 多场景切换 =====
+      const SCENES = window.__SCENES__ || [];
+      const sceneCache = {};
+      let sceneLoadToken = 0;
+      let renderStarted = false;
+      state.sceneIndex = -1;
+
+      function fetchScene(sc) {
+        if (!sceneCache[sc.id]) {
+          sceneCache[sc.id] = Promise.all(sc.maps.map(k =>
+            fetch(`${sc.dir}/${k}.txt?v=1`).then(r => {
+              if (!r.ok) throw new Error('HTTP ' + r.status);
+              return r.text();
+            }).then(txt => [k, txt.trim()])
+          )).then(entries => Object.fromEntries(entries))
+            .catch(err => { delete sceneCache[sc.id]; throw err; });
+        }
+        return sceneCache[sc.id];
+      }
+
+      function updateSceneChips() {
+        document.querySelectorAll('#sceneRow .scene-chip').forEach((b, i) => b.classList.toggle('active', i === state.sceneIndex));
+      }
+
+      async function switchScene(idx) {
+        const sc = SCENES[idx];
+        if (!sc || idx === state.sceneIndex) return;
+        const token = ++sceneLoadToken;
+        const loadingEl = document.getElementById('sceneLoading');
+        const loadTimer = setTimeout(() => loadingEl.classList.add('show'), 150);
+        try {
+          const mapsObj = await fetchScene(sc);
+          if (token !== sceneLoadToken) return;
+          // 清空上一个场景的 PBR 贴图与固定灯光，缺失的通道回到自动物理合成
+          ['roughness', 'metallic', 'ao'].forEach(k => { state.customPbr[k] = false; state.sources[k] = null; });
+          state.pinnedLights = [];
+          await loadEmbeddedMaps(mapsObj);
+          if (token !== sceneLoadToken) return;
+          state.sceneIndex = idx;
+          state.hasUserMaps = true;
+          updateSceneChips();
+          renderPinnedMarkers();
+          try { history.replaceState(null, '', '#' + sc.id); } catch (e) {}
+          if (!renderStarted) { renderStarted = true; requestAnimationFrame(render); }
+        } catch (err) {
+          showToast('场景加载失败，请检查网络后重试');
+        } finally {
+          clearTimeout(loadTimer);
+          if (token === sceneLoadToken) loadingEl.classList.remove('show');
+        }
+      }
+
+      function buildSceneButtons() {
+        const row = document.getElementById('sceneRow');
+        row.innerHTML = '';
+        SCENES.forEach((sc, idx) => {
+          const btn = document.createElement('button');
+          btn.className = 'light-chip scene-chip';
+          btn.innerHTML = `<span>${sc.icon}</span><span>${sc.name}</span>`;
+          btn.addEventListener('click', () => switchScene(idx));
+          row.appendChild(btn);
+        });
+      }
+
+      // 键盘快捷键：数字 1 / 2 直接切换场景
+      window.addEventListener('keydown', e => {
+        if (e.target && /input|textarea/i.test(e.target.tagName)) return;
+        const n = parseInt(e.key, 10);
+        if (n >= 1 && n <= SCENES.length) switchScene(n - 1);
+      });
+
+      window.onload = function () {
+        buildDockButtons();
+        buildSceneButtons();
+        resizeStage();
+        document.body.classList.add('exported-mode');
+        const fromHash = SCENES.findIndex(s => '#' + s.id === location.hash);
+        switchScene(fromHash >= 0 ? fromHash : 0);
+      };
+    })();
+  </script>
+
+</body></html>
